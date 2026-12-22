@@ -32,6 +32,7 @@ soundfile
 av
 tinytag
 syncedlyrics
+nvidia-cublas-cu12
 
 # --- Media, Vision & Document Processing ---
 numpy
