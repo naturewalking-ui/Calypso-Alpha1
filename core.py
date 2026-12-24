@@ -15,9 +15,6 @@ import time
 import random
 import glob
 import ctypes
-import shutil
-from datetime import datetime
-from pathlib import Path
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 # System Engine Imports
@@ -43,12 +40,7 @@ from modules.onboarding_dialog import OnboardingWindow
 from modules.web_research_engine import WebResearchEngine
 from modules.debugger import DiagnosticEngine, DiagnosticHUD
 from modules.conclave import ConclaveEngine
-from modules.deep_mind import DeepMindEngine
-from modules.deep_mind_agent import DeepMindAgent
 from modules.goal_manager import GoalManager
-from modules.budget_manager import BudgetManager
-from modules.nutrition_manager import NutritionManager
-from modules.tokenizer_window import tokenizer_engine
 # Emotion Subsystem Imports
 from modules.emotion.vader import VaderEngine
 from modules.emotion.neurochemistry import NeuroChemistryEngine
@@ -65,8 +57,6 @@ from modules.emotion.relational_resonance import RelationalResonanceEngine
 from modules.emotion.ambiguity import analyze_ambiguity_local
 from modules.emotion.associative_curiosity import AssociativeCuriosityEngine
 from modules.emotion.temporal import TemporalEngine
-from modules.emotion.macro_reverie import MacroReverieEngine
-from modules.emotion.life_quests import LifeQuestEngine
 
 # External Models
 
@@ -160,11 +150,8 @@ def setup_logging():
     return logger
 
 
-logger = logging.getLogger("EmotionEngine")
-
-
 _OTHER_PROTOCOL_TAG_RE = (
-    r'\[(?:NEW_MILESTONE|IMAGE_STYLE_NOTE|REMEMBER_DATE|SET_GOAL|GOAL_PROGRESS|LOG_EXPENSE|SET_BUDGET|SET_BILL_DUE|SAVE_RECIPE|ALDI_ITEM|PLAN_MEAL|ENTER_SCENARIO|EXIT_SCENARIO|GOAL_ACHIEVED|SCENARIO_COMPLETE|'
+    r'\[(?:NEW_MILESTONE|REMEMBER_DATE|SET_GOAL|GOAL_PROGRESS|ENTER_SCENARIO|EXIT_SCENARIO|GOAL_ACHIEVED|SCENARIO_COMPLETE|'
     r'CODE_PROMPT|EVOLVE_TRAIT|SCENARIO_PROMPT|CREATE_SCENARIO|SET_ALARM|'
     r'OFFER_MIND_KEY|SANCTUARY_KEY|MUSIC_PROMPT|MUSIC)(?::|\])'
 )
@@ -230,62 +217,6 @@ def _extract_and_strip_image_prompts(text: str) -> tuple[str, str | None]:
     return text, extracted_prompt
 
 
-# Match complete or truncated trailing repetition loops (e.g. "word word word..." or phrase loops)
-_REPETITION_LOOP_RE = re.compile(
-    r'(\b\w[\w\s,\'\-]{0,40}?\b)(?:[\s,]+(?:\1\b)){3,}(?:[\s,]+[\w\'\-]*)?$',
-    flags=re.IGNORECASE
-)
-_CHAR_STUTTER_RE = re.compile(r'(\b\w[\w\s,\'\-]{1,30}?)(?:\s*\1){5,}.{0,30}$', flags=re.DOTALL)
-
-
-def _detect_and_strip_repetition(text: str) -> tuple[bool, str]:
-    """
-    Detects degenerate LLM token repetition loops (word/phrase stutters or character loops)
-    at the tail of the stream and returns (is_looping, cleaned_text_keeping_first_occurrence).
-    """
-    if not text or len(text) < 25:
-        return False, text
-
-    m = _REPETITION_LOOP_RE.search(text)
-    if m:
-        cleaned = text[:m.start()] + m.group(1)
-        return True, cleaned.rstrip()
-
-    m_char = _CHAR_STUTTER_RE.search(text)
-    if m_char:
-        unit = m_char.group(1)
-        if unit.strip():
-            cleaned = text[:m_char.start()] + unit
-            return True, cleaned.rstrip()
-
-    # Check N-gram word tail repetition (1 to 10 words repeated >= 4 times consecutively)
-    tail_slice = text[-600:]
-    words = tail_slice.split()
-    n_words = len(words)
-    for k in range(1, 11):
-        reps = 4 if k >= 2 else 5
-        if n_words >= k * reps:
-            pattern = [w.lower().strip(".,!?;:\"'()") for w in words[-k:]]
-            if not any(pattern):
-                continue
-            match_count = 1
-            for r in range(2, reps + 4):
-                if n_words < k * r:
-                    break
-                segment = [w.lower().strip(".,!?;:\"'()") for w in words[-k * r : -k * (r - 1)]]
-                if segment == pattern:
-                    match_count += 1
-                else:
-                    break
-            if match_count >= reps:
-                # Strip the repeated tail occurrences from the text while keeping the first occurrence
-                phrase_pattern = r'(?:\s+' + r'\s+'.join(re.escape(w) for w in words[-k:]) + r'){' + str(match_count - 1) + r',}\s*$'
-                cleaned = re.sub(phrase_pattern, '', text, flags=re.IGNORECASE)
-                return True, cleaned.rstrip()
-
-    return False, text
-
-
 def extract_and_clean(text: str, is_email_mode: bool = False):
     clean_text = text
 
@@ -299,15 +230,11 @@ def extract_and_clean(text: str, is_email_mode: bool = False):
             clean_text = after_strip
         else:
             thought_val = re.sub(r'</?think>', '', clean_text, flags=re.IGNORECASE).strip()
-            _, thought_val = _detect_and_strip_repetition(thought_val)
             clean_text = f"*(speaking aloud from her deep deliberations)* \"{thought_val}\"" if thought_val else ""
 
     # 3. Strip any rogue orphan </think> tags
     clean_text = re.sub(r'^.*?</think>', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
     clean_text = re.sub(r'</?think>', '', clean_text, flags=re.IGNORECASE)
-
-    # 3.5 Strip any degenerate trailing repetition loops before and after protocol extraction
-    _, clean_text = _detect_and_strip_repetition(clean_text)
 
     # Extract Action and Syntax Protocols from clean_text (never from inside <think> blocks)
     clean_text, image_prompt = _extract_and_strip_image_prompts(clean_text)
@@ -345,27 +272,6 @@ def extract_and_clean(text: str, is_email_mode: bool = False):
     goal_prog_match = re.search(r'\[GOAL_PROGRESS:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
     goal_progress_val = goal_prog_match.group(1).strip() if goal_prog_match else None
 
-    log_exp_match = re.search(r'\[LOG_EXPENSE:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    log_expense_val = log_exp_match.group(1).strip() if log_exp_match else None
-
-    set_bud_match = re.search(r'\[SET_BUDGET:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    set_budget_val = set_bud_match.group(1).strip() if set_bud_match else None
-
-    set_bill_due_match = re.search(r'\[SET_BILL_DUE:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    set_bill_due_val = set_bill_due_match.group(1).strip() if set_bill_due_match else None
-
-    save_rec_match = re.search(r'\[SAVE_RECIPE:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    save_recipe_val = save_rec_match.group(1).strip() if save_rec_match else None
-
-    aldi_item_match = re.search(r'\[ALDI_ITEM:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    aldi_item_val = aldi_item_match.group(1).strip() if aldi_item_match else None
-
-    plan_meal_match = re.search(r'\[PLAN_MEAL:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    plan_meal_val = plan_meal_match.group(1).strip() if plan_meal_match else None
-
-    img_style_match = re.search(r'\[IMAGE_STYLE_NOTE:\s*(.*?)(?:\]|$)', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    image_style_note_val = img_style_match.group(1).strip() if img_style_match else None
-
     exit_sc_match = re.search(
         r'\[(?:EXIT_SCENARIO|GOAL_ACHIEVED|SCENARIO_COMPLETE)(?::\s*(.*?))?(?:\]|$)',
         clean_text,
@@ -388,16 +294,9 @@ def extract_and_clean(text: str, is_email_mode: bool = False):
     clean_text = re.sub(r'\[(?:OFFER_MIND_KEY|SANCTUARY_KEY):.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
 
     clean_text = re.sub(r'\[NEW_MILESTONE:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)    
-    clean_text = re.sub(r'\[IMAGE_STYLE_NOTE:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
     clean_text = re.sub(r'\[REMEMBER_DATE:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
     clean_text = re.sub(r'\[SET_GOAL:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
     clean_text = re.sub(r'\[GOAL_PROGRESS:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    clean_text = re.sub(r'\[LOG_EXPENSE:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    clean_text = re.sub(r'\[SET_BUDGET:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    clean_text = re.sub(r'\[SET_BILL_DUE:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    clean_text = re.sub(r'\[SAVE_RECIPE:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    clean_text = re.sub(r'\[ALDI_ITEM:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
-    clean_text = re.sub(r'\[PLAN_MEAL:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
     clean_text = re.sub(r'\[SET_ALARM:.*?(?:\]|$)', '', clean_text, flags=re.DOTALL | re.IGNORECASE)
     
     clean_text = re.sub(r'```.*?```', '', clean_text, flags=re.DOTALL)
@@ -409,9 +308,7 @@ def extract_and_clean(text: str, is_email_mode: bool = False):
         clean_text = re.sub(r'^(?:Subject|Re):\s*.*?\n+', '', clean_text, flags=re.IGNORECASE)
         clean_text = re.sub(r'^Dear\s+[^,\n]+,\s*', '', clean_text, flags=re.IGNORECASE)
 
-    _, clean_text = _detect_and_strip_repetition(clean_text)
-
-    return clean_text.strip(), image_prompt, new_milestone, entered_scenario_id, code_prompt, scenario_prompt, set_alarm_val, mind_key, evolve_trait_val, music_prompt, exit_scenario_val, remember_date_val, set_goal_val, goal_progress_val, log_expense_val, set_budget_val, set_bill_due_val, save_recipe_val, aldi_item_val, plan_meal_val, image_style_note_val
+    return clean_text.strip(), image_prompt, new_milestone, entered_scenario_id, code_prompt, scenario_prompt, set_alarm_val, mind_key, evolve_trait_val, music_prompt, exit_scenario_val, remember_date_val, set_goal_val, goal_progress_val
 
 def prune_conversation_history(history: list, num_ctx: int, num_predict: int, system_prompt: str = "") -> list:
     """
@@ -422,10 +319,8 @@ def prune_conversation_history(history: list, num_ctx: int, num_predict: int, sy
       - Dynamic tokenizer safety margin
     Only evicts the oldest turn when the context budget is truly exhausted.
     """
-    cpt = getattr(tokenizer_engine, "calibrated_chars_per_token", 3.5) or 3.5
-
     def est_tokens(text: str) -> int:
-        return max(1, int(len(text) / cpt))
+        return max(1, int(len(text) / 3.5))
 
     system_tokens = est_tokens(system_prompt) if system_prompt else 2500
     predict_tokens = int(num_predict) if num_predict and int(num_predict) > 0 else 4096
@@ -434,115 +329,51 @@ def prune_conversation_history(history: list, num_ctx: int, num_predict: int, sy
     # Remaining token budget for working dialogue history
     history_budget = max(2000, int(num_ctx) - (system_tokens + predict_tokens + safety_margin))
 
-    # Prune oldest messages until history fits within budget, always preserving at least the latest user turn
-    while len(history) > 1:
+    # Prune oldest messages until history fits within budget
+    while history:
         current_tokens = sum(est_tokens(m.get("content", "")) for m in history)
         if current_tokens <= history_budget:
             break
         history.pop(0)
 
-    # Ensure the history always begins with a user prompt (without discarding the sole latest turn)
-    while len(history) > 1 and history[0].get("role") != "user":
+    # Ensure the history always begins with a user prompt
+    while history and history[0].get("role") != "user":
         history.pop(0)
-
-    # Guard: If a single massive pasted file still exceeds history_budget, trim safely instead of sending empty history
-    if len(history) == 1:
-        only_msg = history[0]
-        only_content = only_msg.get("content", "")
-        if est_tokens(only_content) > history_budget:
-            max_chars = max(4000, int(history_budget * cpt))
-            trimmed = dict(only_msg)
-            trimmed["content"] = (
-                only_content[:max_chars]
-                + f"\n\n[...Input truncated at {max_chars:,} chars to fit active {num_ctx:,}-token context window...]"
-            )
-            history = [trimmed]
 
     return history
 
 
-def stream_ollama_to_gui(
-    system_prompt: str,
-    conversation_history: list,
-    gui,
-    options_override: dict = None,
-    preserve_brackets: bool = False,
-) -> tuple[str, dict, list]:
+def stream_ollama_to_gui(system_prompt: str, conversation_history: list, gui) -> str:
     """
-    Streams Ollama response to GUI with real-time <think> / <|thought|> filtering, repetition loop breaking,
-    StreamSentry auto-continuation if generation is truncated by token limits (done_reason == 'length'),
-    and captures Ollama API token evaluation metadata (`prompt_eval_count`, `eval_count`, durations).
+    Streams Ollama response to GUI with real-time <think> filtering and StreamSentry
+    auto-continuation if generation is truncated by token limits (done_reason == 'length').
     """
     full_tokens = []
     stream_buffer = ""
     inside_sq = False
     inside_think = False
-    active_think_close = "</think>"
-    in_api_thinking = False
-    repetition_aborted = False
 
-    suppress_pattern = r'^\[(?:IMAGE_PROMPT|IMAGE_STYLE_NOTE|NEW_MILESTONE|REMEMBER_DATE|SET_GOAL|GOAL_PROGRESS|LOG_EXPENSE|SET_BUDGET|SET_BILL_DUE|SAVE_RECIPE|ALDI_ITEM|PLAN_MEAL|ENTER_SCENARIO|EXIT_SCENARIO|GOAL_ACHIEVED|SCENARIO_COMPLETE|CODE_PROMPT|EVOLVE_TRAIT|SCENARIO_PROMPT|CREATE_SCENARIO|SET_ALARM|OFFER_MIND_KEY|SANCTUARY_KEY|MUSIC_PROMPT|MUSIC)(?::|\])'
+    suppress_pattern = r'^\[(?:IMAGE_PROMPT|NEW_MILESTONE|ENTER_SCENARIO|EXIT_SCENARIO|GOAL_ACHIEVED|SCENARIO_COMPLETE|CODE_PROMPT|EVOLVE_TRAIT|SCENARIO_PROMPT|CREATE_SCENARIO|SET_ALARM|OFFER_MIND_KEY|SANCTUARY_KEY|MUSIC_PROMPT|MUSIC)(?::|\])'
     THINK_OPEN = "<think>"
     THINK_CLOSE = "</think>"
-    GEMMA_THOUGHT_TAG = "<|thought|>"
-    GEMMA_THOUGHT_CLOSE_ALT = "<|/thought|>"
-    GEMMA_THINK_PROMPT_TAG = "<|think|>"
-
-    effective_options = dict(config.OLLAMA_OPTIONS)
-    if options_override:
-        effective_options.update(options_override)
 
     max_continuations = 2
     continuation_pass = 0
 
-    num_ctx = int(effective_options.get("num_ctx", 32768))
-    num_predict = int(effective_options.get("num_predict", 8192))
-    pruned_history = prune_conversation_history(
-        list(conversation_history), num_ctx, num_predict, system_prompt
-    )
-    sanitized_history = []
-    last_idx = len(pruned_history) - 1
-    for idx, m in enumerate(pruned_history):
-        if not isinstance(m, dict):
-            continue
-        role = m.get("role", "user")
-        content = str(m.get("content", "") or "")
-
-        # In normal Calypso spoken chat (not Deep Mind), condense stale >8,000-char raw file dumps
-        # from earlier turns so an old 80KB file paste never drowns out recent conversational memory.
-        if not preserve_brackets and idx < last_idx and len(content) > 8000:
-            content = (
-                content[:1800]
-                + f"\n\n...[Earlier large file/code paste ({len(content):,} chars) condensed in active chat buffer]...\n\n"
-                + content[-600:]
-            )
-
-        # Enforce strict user/assistant alternation for Gemma GGUF Jinja chat templates
-        if sanitized_history and sanitized_history[-1]["role"] == role:
-            sanitized_history[-1]["content"] = f"{sanitized_history[-1]['content']}\n\n{content}".strip()
-        else:
-            sanitized_history.append({"role": role, "content": content})
-
+    sanitized_history = [
+        {"role": m.get("role", "user"), "content": m.get("content", "")}
+        for m in conversation_history
+        if isinstance(m, dict)
+    ]
     current_messages = [{"role": "system", "content": system_prompt}]
     current_messages.extend(sanitized_history)
-
-    ollama_meta = {
-        "prompt_eval_count": 0,
-        "eval_count": 0,
-        "prompt_eval_duration": 0,
-        "eval_duration": 0,
-        "total_duration": 0,
-        "load_duration": 0,
-        "done_reason": "stop",
-        "continuation_passes": 0,
-    }
 
     while continuation_pass <= max_continuations:
         payload = {
             "model": config.MODEL_NAME,
             "messages": current_messages,
             "stream": True,
-            "options": effective_options
+            "options": config.OLLAMA_OPTIONS
         }
 
         req = urllib.request.Request(
@@ -552,12 +383,10 @@ def stream_ollama_to_gui(
         )
 
         done_reason = "stop"
-        token_counter = 0
 
-        req_timeout = 240 if preserve_brackets else 90
         try:
             with gpu_vram_lock:
-                with urllib.request.urlopen(req, timeout=req_timeout) as response:
+                with urllib.request.urlopen(req, timeout=90) as response:
                     for line in response:
                         if not line:
                             continue
@@ -565,83 +394,26 @@ def stream_ollama_to_gui(
 
                         if chunk.get("done"):
                             done_reason = chunk.get("done_reason", "stop")
-                            ollama_meta["done_reason"] = done_reason
-                            if chunk.get("prompt_eval_count"):
-                                # Keep the primary pass prompt_eval_count (or latest if first pass was cached/0)
-                                if ollama_meta["prompt_eval_count"] == 0 or continuation_pass == 0:
-                                    ollama_meta["prompt_eval_count"] = int(chunk.get("prompt_eval_count", 0))
-                                    ollama_meta["prompt_eval_duration"] = int(chunk.get("prompt_eval_duration", 0))
-                            ollama_meta["eval_count"] += int(chunk.get("eval_count", 0) or 0)
-                            ollama_meta["eval_duration"] += int(chunk.get("eval_duration", 0) or 0)
-                            ollama_meta["total_duration"] += int(chunk.get("total_duration", 0) or 0)
-                            ollama_meta["load_duration"] = max(
-                                ollama_meta["load_duration"],
-                                int(chunk.get("load_duration", 0) or 0)
-                            )
-                            ollama_meta["continuation_passes"] = continuation_pass
 
-                        msg_obj = chunk.get("message", {}) or {}
-                        thinking_tok = msg_obj.get("thinking", "")
-                        if thinking_tok:
-                            if not in_api_thinking:
-                                full_tokens.append("<think>")
-                                in_api_thinking = True
-                            full_tokens.append(thinking_tok)
-
-                        token = msg_obj.get("content", "")
+                        token = chunk.get("message", {}).get("content", "")
                         if not token:
-                            if chunk.get("done") and in_api_thinking:
-                                full_tokens.append("</think>")
-                                in_api_thinking = False
                             continue
-
-                        if in_api_thinking:
-                            full_tokens.append("</think>")
-                            in_api_thinking = False
 
                         full_tokens.append(token)
                         stream_buffer += token
-                        token_counter += 1
-
-                        # Real-time Repetition Breaker: Abort stream immediately if degenerate repetition loop starts
-                        if token_counter % 8 == 0:
-                            recent_tail = "".join(full_tokens[-120:])
-                            is_looping, _ = _detect_and_strip_repetition(recent_tail)
-                            if is_looping:
-                                logger.warning("[StreamSentry] Degenerate token repetition loop detected mid-stream. Aborting generation early.")
-                                repetition_aborted = True
-                                done_reason = "repetition_abort"
-                                stream_buffer = ""
-                                break
 
                         while stream_buffer:
                             if not inside_sq and not inside_think:
-                                # Strip any echoed <|think|> directive token immediately
-                                low_buf = stream_buffer.lower()
-                                gt_prompt_idx = low_buf.find(GEMMA_THINK_PROMPT_TAG)
-                                if gt_prompt_idx != -1:
-                                    stream_buffer = stream_buffer[:gt_prompt_idx] + stream_buffer[gt_prompt_idx + len(GEMMA_THINK_PROMPT_TAG):]
-                                    if not stream_buffer:
-                                        break
-                                    low_buf = stream_buffer.lower()
+                                sq_idx = stream_buffer.find("[")
+                                th_idx = stream_buffer.lower().find(THINK_OPEN)
 
-                                sq_idx = -1 if preserve_brackets else stream_buffer.find("[")
-                                th_idx = low_buf.find(THINK_OPEN)
-                                gth_idx = low_buf.find(GEMMA_THOUGHT_TAG)
-
-                                starts = (
-                                    [(idx, "sq", "") for idx in [sq_idx] if idx != -1]
-                                    + [(idx, "th", THINK_OPEN) for idx in [th_idx] if idx != -1]
-                                    + [(idx, "gth", GEMMA_THOUGHT_TAG) for idx in [gth_idx] if idx != -1]
-                                )
+                                starts = [(idx, "sq") for idx in [sq_idx] if idx != -1] + \
+                                         [(idx, "th") for idx in [th_idx] if idx != -1]
 
                                 if not starts:
                                     partial_len = 0
-                                    watch_tags = (THINK_OPEN, GEMMA_THOUGHT_TAG, GEMMA_THINK_PROMPT_TAG)
-                                    max_tag_len = max(len(t) for t in watch_tags)
-                                    for length in range(min(len(stream_buffer), max_tag_len - 1), 0, -1):
-                                        tail_low = stream_buffer[-length:].lower()
-                                        if any(t.startswith(tail_low) for t in watch_tags):
+                                    for length in range(min(len(stream_buffer), len(THINK_OPEN) - 1), 0, -1):
+                                        if THINK_OPEN.startswith(stream_buffer[-length:].lower()):
                                             partial_len = length
                                             break
 
@@ -657,7 +429,7 @@ def stream_ollama_to_gui(
                                         break
 
                                 starts.sort(key=lambda x: x[0])
-                                first_pos, tag_type, matched_open = starts[0]
+                                first_pos, tag_type = starts[0]
 
                                 if first_pos > 0:
                                     gui.append_stream_token(stream_buffer[:first_pos])
@@ -665,35 +437,17 @@ def stream_ollama_to_gui(
 
                                 if tag_type == "sq":
                                     inside_sq = True
-                                elif tag_type == "gth":
-                                    inside_think = True
-                                    active_think_close = GEMMA_THOUGHT_TAG
-                                    stream_buffer = stream_buffer[len(matched_open):]
                                 else:
                                     inside_think = True
-                                    active_think_close = THINK_CLOSE
-                                    stream_buffer = stream_buffer[len(matched_open):]
+                                    stream_buffer = stream_buffer[len(THINK_OPEN):]
 
                             elif inside_think:
-                                low_buf = stream_buffer.lower()
-                                if active_think_close == GEMMA_THOUGHT_TAG:
-                                    c1 = low_buf.find(GEMMA_THOUGHT_TAG)
-                                    c2 = low_buf.find(GEMMA_THOUGHT_CLOSE_ALT)
-                                    candidates = [(pos, tag) for pos, tag in ((c1, GEMMA_THOUGHT_TAG), (c2, GEMMA_THOUGHT_CLOSE_ALT)) if pos != -1]
-                                    if candidates:
-                                        candidates.sort(key=lambda x: x[0])
-                                        th_end, close_tok = candidates[0]
-                                        stream_buffer = stream_buffer[th_end + len(close_tok):]
-                                        inside_think = False
-                                    else:
-                                        break
+                                th_end = stream_buffer.lower().find(THINK_CLOSE)
+                                if th_end != -1:
+                                    stream_buffer = stream_buffer[th_end + len(THINK_CLOSE):]
+                                    inside_think = False
                                 else:
-                                    th_end = low_buf.find(THINK_CLOSE)
-                                    if th_end != -1:
-                                        stream_buffer = stream_buffer[th_end + len(THINK_CLOSE):]
-                                        inside_think = False
-                                    else:
-                                        break
+                                    break
 
                             elif inside_sq:
                                 is_suppressed = bool(re.match(suppress_pattern, stream_buffer, re.IGNORECASE))
@@ -745,20 +499,17 @@ def stream_ollama_to_gui(
         except Exception as e:
             err_msg = f"[Notice: Ollama stream error: {e}]"
             gui.append_system_notice(err_msg)
-            return err_msg, ollama_meta, pruned_history
+            return err_msg
 
-        # StreamSentry auto-continuation check (never continue if repetition loop was detected)
-        if done_reason == "length" and not repetition_aborted and continuation_pass < max_continuations:
-            partial_text = "".join(full_tokens)
-            is_looping_end, cleaned_partial = _detect_and_strip_repetition(partial_text)
-            if is_looping_end:
-                logger.warning("[StreamSentry] Response hit length limit due to repetition loop. Skipping continuation and salvaging clean prefix.")
-                full_tokens = [cleaned_partial]
-                break
+        # StreamSentry auto-continuation check
+        if done_reason == "length" and continuation_pass < max_continuations:
             continuation_pass += 1
-            logger.info(f"[StreamSentry] Response truncated by token limit (done_reason='length'). Continuing stream (pass {continuation_pass}/{max_continuations})...")
+            logging.getLogger("EmotionEngine").info(
+                f"[StreamSentry] Response truncated by token limit (done_reason='length'). Continuing stream (pass {continuation_pass}/{max_continuations})..."
+            )
+            partial_text = "".join(full_tokens)
             current_messages = [{"role": "system", "content": system_prompt}]
-            current_messages.extend(sanitized_history)
+            current_messages.extend(conversation_history)
             current_messages.append({"role": "assistant", "content": partial_text})
             current_messages.append({
                 "role": "user",
@@ -768,7 +519,7 @@ def stream_ollama_to_gui(
         else:
             break
 
-    if stream_buffer and not inside_think and not repetition_aborted:
+    if stream_buffer and not inside_think:
         if inside_sq:
             if not re.match(suppress_pattern, stream_buffer, re.IGNORECASE):
                 gui.append_stream_token(stream_buffer)
@@ -776,24 +527,10 @@ def stream_ollama_to_gui(
             gui.append_stream_token(stream_buffer)
         stream_buffer = ""
 
-    raw_full = "".join(full_tokens).strip()
-    _, raw_full = _detect_and_strip_repetition(raw_full)
-    return raw_full, ollama_meta, pruned_history
+    return "".join(full_tokens).strip()
 
 def main():
     logger = setup_logging()
-
-    # Run first-run onboarding standalone BEFORE initializing databases, TTS, or main GUI
-    just_onboarded = False
-    if settings_manager.is_first_run():
-        logger.info("[Onboarding] First-run calibration required — launching standalone setup wizard...")
-        subprocess.run([sys.executable, "-m", "modules.onboarding_dialog"], check=False)
-        settings_manager.load()
-        if settings_manager.is_first_run():
-            logger.info("[Onboarding] Setup wizard closed before completion — exiting cleanly.")
-            return
-        just_onboarded = True
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute_type = "float16" if device == "cuda" else "int8"
     logger.info(f"Compute device: {device} ({compute_type})")
@@ -825,20 +562,17 @@ def main():
         print("[✓] Temporal Ledger & Calendar Radar Loaded")
         goal_manager = GoalManager()
         print(f"[✓] Personal Goal & Accountability Engine Loaded ({len(goal_manager.get_active_goals())} active goals)")
-        budget_manager = BudgetManager(calendar_manager=goal_manager.calendar_manager, goal_manager=goal_manager)
-        budget_manager.sync_bills_to_calendar()
-        print("[✓] Deterministic Decimal Budget, Bill Radar & Financial Goal Overseer Loaded")
         kg_engine = KnowledgeGraphEngine(db_path=memory.memory_dir / f"knowledge_graph_{memory.character_name}.db")
         print("[✓] Relational Knowledge Graph Engine Loaded")
         vader = VaderEngine()
         print("[✓] VADER Sensory Engine Loaded")
-        neuro = NeuroChemistryEngine(character_name=active_ai_name)
+        neuro = NeuroChemistryEngine()
         print("[✓] Neurochemistry Engine Loaded")
-        esteem = EsteemEngine(character_name=active_ai_name)
+        esteem = EsteemEngine()
         print("[✓] Esteem Engine Loaded")
         homeostasis = HomeostaticGravityEngine()
         print("[✓] Homeostasis Engine Loaded")
-        affinity = AffinityEngine(character_name=active_ai_name)
+        affinity = AffinityEngine()
         print("[✓] Affinity / Subconscious Engine Loaded")
         personas = PersonaEngine()
         print("[✓] Personas Engine Loaded")
@@ -855,13 +589,6 @@ def main():
         print("[✓] Subconscious & Dream Engine Loaded")
         resonance_engine = RelationalResonanceEngine(memory_engine=memory)
         print("[✓] Relational Resonance & Metacognitive Engine Loaded")
-        macro_reverie = MacroReverieEngine(character_name=active_ai_name)
-        _mr_stat = macro_reverie.get_status()
-        print(
-            f"[✓] 25-Round Macro Reverie Engine Loaded "
-            f"({_mr_stat['rounds_recorded']}/{_mr_stat['cycle_length']} turns, "
-            f"cycles={_mr_stat['completed_cycles']})"
-        )
         scenario_engine = ScenarioEngine(embedding_function=affinity.ef)
         print(f"[✓] Roleplay Engine Loaded: {len(scenario_engine.scenarios)} scenarios indexed")
         coding_engine = CodingModule()
@@ -894,32 +621,12 @@ def main():
         print("[✓] Circadian Alarm & Wake-up Service Loaded")
         library_engine = LibraryEngine()
         print(f"[✓] Reference Library Engine Loaded ({library_engine.count()} passages indexed in Option B ChromaDB)")
-        nutrition_manager = NutritionManager(budget_manager=budget_manager, library_engine=library_engine)
-        print("[✓] Deterministic Nutrition Advisor, Cookbook Vault & Aldi Pantry Loaded")
         web_research = WebResearchEngine()
         print("[✓] Autonomous Web Research & Epistemic Filter Loaded")
-        curiosity_engine = AssociativeCuriosityEngine(
-            memory_engine=memory,
-            kg_engine=kg_engine,
-            library_engine=library_engine,
-        )
+        curiosity_engine = AssociativeCuriosityEngine(memory_engine=memory, kg_engine=kg_engine)
         print("[✓] Associative Curiosity & Autonomous Interest Ledger Loaded")
-        life_quest_engine = LifeQuestEngine(character_name=active_ai_name)
-        _lq_stat = life_quest_engine.get_status()
-        print(
-            f"[✓] Real-World Life Quest Engine Loaded "
-            f"({_lq_stat['rounds_since_last_quest']}/{_lq_stat['cycle_length']} rounds, "
-            f"catalog={_lq_stat['catalog_count']}, completed={_lq_stat['completed_count']})"
-        )
         conclave_engine = ConclaveEngine()
         print(f"[✓] Philosophical Conclave Engine Loaded ({len(conclave_engine.get_available_philosophers())} guest intellects indexed)")
-        deep_mind_engine = DeepMindEngine(personas_dir=config.PERSONAS_DIR)
-        deep_mind_agent = DeepMindAgent(
-            project_root=config.BASE_DIR,
-            backup_dir=config.BACKUP_DIR,
-            direct_write_enabled=deep_mind_engine.direct_write_enabled,
-        )
-        print("[✓] Deep Mind Analytical Stasis & Direct-Write/Diagnostic Agent Loaded (gemma.md)")
         health = diagnostics.run_boot_diagnostics(config.OLLAMA_URL, config.MODEL_NAME)
         if health["errors"]:
             logger.warning(f"⚠️ [Diagnostics] Boot anomalies detected: {health['errors']}")
@@ -933,11 +640,7 @@ def main():
     conversation_history = memory.load_working_session(max_turns=50)
     saved_companion_name = settings_manager.get("companion_name")
     saved_nickname = settings_manager.get("companion_nickname")
-    saved_stance = settings_manager.get("discovered_relational_need")
     needs_save = False
-
-    if active_ai_name and memory.core_facts.get("ai_name") != active_ai_name:
-        memory.set_ai_name(active_ai_name)
     
     if saved_companion_name and memory.core_facts.get("companion_name") != saved_companion_name:
         memory.core_facts["companion_name"] = saved_companion_name
@@ -945,10 +648,6 @@ def main():
 
     if saved_nickname and memory.core_facts.get("companion_nickname") != saved_nickname:
         memory.core_facts["companion_nickname"] = saved_nickname
-        needs_save = True
-
-    if saved_stance and not memory.core_facts.get("discovered_relational_need"):
-        memory.core_facts["discovered_relational_need"] = saved_stance
         needs_save = True
 
     if needs_save:
@@ -1004,10 +703,7 @@ def main():
         document_processor=doc_processor,
         alarm_service=alarm_service,
         library_engine=library_engine,
-        goal_manager=goal_manager,
-        budget_manager=budget_manager,
-        nutrition_manager=nutrition_manager,
-        web_research=web_research
+        goal_manager=goal_manager
     )
 
     # Attach live diagnostic and limbic telemetry references to GUIEngine
@@ -1017,73 +713,6 @@ def main():
     gui.affinity = affinity
     gui.memory_engine = memory
     gui.music_manager = music_manager
-
-    def _build_live_tokenizer_snapshot() -> dict:
-        """Synthesizes an immediate prompt & context window breakdown from live runtime subsystems."""
-        cur_felt = homeostasis.resolve_felt_state(neuro, esteem, affinity)
-        cur_tier = cur_felt.get("final_tier", "warm")
-        cur_mode = "scenario" if scenario_engine.is_active else "chat"
-        cur_persona = personas.load_persona(cur_tier)
-        cur_somatic = neuro.get_somatic_profile(scenario_engine.get_active_somatic_tags())
-        est_val = esteem.current_t_score
-        if est_val >= 60:
-            est_stance = "Confident, secure, emotionally open, and uninhibited."
-        elif est_val >= 45:
-            est_stance = "Grounded, receptive, and steady."
-        else:
-            est_stance = "Vulnerable, cautious, mildly guarded, seeking reassurance."
-
-        act_drives = [
-            f"{th} ({int(d.get('intensity', 0.0) * 100)}%)"
-            for th, d in affinity.themes.items()
-            if d.get("intensity", 0.0) >= 0.45
-        ]
-        drives_s = ", ".join(act_drives) if act_drives else "Calm baseline / equilibrium"
-        core_f = memory.get_core_facts_prompt()
-        prev_ep = memory.get_last_interaction_epoch(conversation_history)
-        temp_s, _ = memory.get_temporal_context_prompt(prev_ep)
-        cal_s = temporal_engine.get_calendar_prompt_block(mark_followed_up=False)
-        if cal_s:
-            temp_s = f"{temp_s}\n\n{cal_s}"
-        goals_s = goal_manager.get_active_goals_prompt_block()
-        if goals_s:
-            temp_s = f"{temp_s}\n\n{goals_s}"
-        bud_s = budget_manager.get_active_budget_prompt_block()
-        if bud_s:
-            temp_s = f"{temp_s}\n\n{bud_s}"
-        nut_s = nutrition_manager.get_active_nutrition_prompt_block()
-        if nut_s:
-            temp_s = f"{temp_s}\n\n{nut_s}"
-
-        sc_s = scenario_engine.format_active_context()
-        vis_s = memory.get_visual_art_direction_prompt() if hasattr(memory, "get_visual_art_direction_prompt") else ""
-        sys_p = build_system_prompt(
-            current_tier=cur_tier,
-            persona_content=cur_persona,
-            somatic_desc=cur_somatic,
-            esteem_stance=est_stance,
-            active_drives_str=drives_s,
-            core_facts_prompt=core_f,
-            mode=cur_mode,
-            scenario_context_str=sc_s,
-            temporal_context_str=temp_s,
-            visual_art_context_str=vis_s,
-        )
-        n_ctx = int(config.OLLAMA_OPTIONS.get("num_ctx", 32768))
-        n_pred = int(config.OLLAMA_OPTIONS.get("num_predict", 8192))
-        pruned_h = prune_conversation_history(list(conversation_history), n_ctx, n_pred, sys_p)
-        return tokenizer_engine.record_turn_telemetry(
-            system_prompt=sys_p,
-            pruned_history=pruned_h,
-            full_history_count=len(conversation_history),
-            raw_output="",
-            cleaned_output="",
-            ollama_meta={},
-            tier=cur_tier,
-            mode=cur_mode,
-        )
-
-    gui.build_tokenizer_snapshot_callback = _build_live_tokenizer_snapshot
 
     avatar = AvatarModule(avatar_label=gui.avatar_label)
     gui.avatar_module = avatar
@@ -1117,12 +746,50 @@ def main():
     if music_manager:
         music_manager.add_status_listener(_refresh_dance_easter_egg)
 
-    # Pre-boot standalone onboarding has already completed at this point
+    # First-run Onboarding synchronization gate
     onboarding_event = threading.Event()
-    onboarding_event.set()
-    if just_onboarded:
-        comp_name = settings_manager.get("companion_name", "Companion")
+
+    def handle_onboarding_completed(new_settings):
+        nonlocal active_ai_name
+        active_ai_name = new_settings.get("ai_name", "Calypso")
+        comp_name = new_settings.get("companion_name", "Companion")
+        nick_name = new_settings.get("companion_nickname", "")
+        stance = new_settings.get("discovered_relational_need", "")
+
+        # Synchronize core facts
+        memory.set_ai_name(active_ai_name)
+        memory.update_companion_info(name=comp_name, nickname=nick_name)
+        if stance:
+            memory.core_facts["discovered_relational_need"] = stance
+            memory.save_core_facts(memory.core_facts)
+
+        # Synchronize dependent engine state
+        agency_engine.character_name = memory.character_name
+        agency_engine.storage_file = config.MEMORY_DIR / f"agency_state_{memory.character_name}.json"
+        kg_engine.db_path = memory.memory_dir / f"knowledge_graph_{memory.character_name}.db"
+        temporal_engine.character_name = memory.character_name
+        temporal_engine.ledger_file = memory.memory_dir / f"temporal_ledger_{memory.character_name}.json"
+        if music_gen:
+            music_gen.character_name = active_ai_name
+
+        # Synchronize voice & avatar mode selected during onboarding
+        if audio and new_settings.get("kokoro_voice"):
+            audio.set_voice(new_settings.get("kokoro_voice"))
+        if avatar and new_settings.get("avatar_mode"):
+            avatar.set_mode(new_settings.get("avatar_mode"), persist=False)
+
         gui.append_system_notice(f"🌟 [Calibration Complete]: Welcome, {comp_name}. {active_ai_name} is awakening...")
+        onboarding_event.set()
+
+    if settings_manager.is_first_run():
+        def _launch_onboarding_modal():
+            OnboardingWindow(
+                parent_root=gui.root,
+                on_complete_callback=handle_onboarding_completed
+            )
+        gui.root.after(120, _launch_onboarding_modal)
+    else:
+        onboarding_event.set()
 
     def _persist_sanctum_state(unlocked_once: bool = True, deception_locked: bool = False):
         memory.core_facts["sanctum_unlocked_once"] = bool(unlocked_once)
@@ -1342,271 +1009,6 @@ def main():
 
         threading.Thread(target=_synth_and_show_conclave, daemon=True).start()
 
-    # -------------------------------------------------------------
-    # SENSATION / AROUSAL PERSONA SELECTION HELPER (AROUSAL >= 0.69)
-    # -------------------------------------------------------------
-    def _surface_sensation_persona_card(intensity_val: float, label_val: str = None):
-        if not label_val or label_val == "Calypso's Seduction":
-            label_val = f"{settings_manager.get('ai_name', 'Calypso')}'s Seduction"
-        sensation_dir = config.PERSONAS_DIR / "sensation"
-
-        def _engage_sensation_persona(selected_persona: str, display_name: str = ""):
-            affinity.commit_to_affinity("Arousal", duration=5, persona_override=selected_persona)
-            avatar.display(selected_persona)
-            shown = display_name or selected_persona.split("/")[-1].replace("_", " ").title()
-            gui.append_system_notice(
-                f"🔥 [Sensation Engaged]: 5-turn immersion locked into '{shown}' persona."
-            )
-
-        def _decline_sensation_persona():
-            affinity.revert_commitment("Arousal")
-            gui.append_system_notice("🌿 [Sensation Grounded]: Arousal refractory hyper-decay started.")
-
-        gui.append_sensation_persona_card(
-            sensation_dir=sensation_dir,
-            intensity=intensity_val,
-            label=label_val,
-            on_select=_engage_sensation_persona,
-            on_decline=_decline_sensation_persona,
-        )
-
-    # -------------------------------------------------------------
-    # DEEP MIND ANALYTICAL STASIS HELPERS (DEEP_MIND >= 0.69 -> GEMMA.MD)
-    # -------------------------------------------------------------
-    def _export_deep_mind_session():
-        comp_curr_name = memory.core_facts.get("companion_name", "User")
-        saved_path = deep_mind_engine.export_transcript_markdown(companion_name=comp_curr_name)
-        if saved_path:
-            gui.append_system_notice(f"📄 [Deep Mind Exported]: Saved Markdown transcript to '{saved_path}'.")
-        else:
-            gui.append_system_notice("ℹ️ [Deep Mind Export]: No Deep Mind analytical exchanges to export yet.")
-        return saved_path
-
-    def _engage_deep_mind_session(topic_hint: str = ""):
-        if audio:
-            audio.stop_playback()
-        info = deep_mind_engine.start_session(trigger_hint=topic_hint)
-        affinity.commit_to_affinity("Deep_Mind", duration=-1)
-        avatar.display("gemma")
-        gui.update_telemetry(
-            vader_score=0.0,
-            current_tier="gemma",
-            neuro_data=neuro.chemicals,
-            esteem_val=esteem.current_t_score,
-            affinity_data=affinity.themes,
-        )
-        gui.append_system_notice(
-            f"🧠 [Deep Mind Engaged — Limbic Stasis]: Emotion engine suspended, context isolated "
-            f"(gemma.md • T={info['temperature']:.2f}), TTS muted."
-        )
-
-    deep_mind_distill_thread = None
-
-    def _conclude_deep_mind_session(notice_prefix: str = "🌿 [Deep Mind Concluded]"):
-        nonlocal deep_mind_distill_thread
-        was_active = deep_mind_engine.is_active
-        snapshot = deep_mind_engine.end_session()
-        affinity.revert_commitment("Deep_Mind")
-        if hasattr(gui, "dismiss_deep_mind_card"):
-            gui.dismiss_deep_mind_card()
-
-        thawed_felt = homeostasis.resolve_felt_state(neuro, esteem, affinity)
-        thawed_tier = manual_persona_override or thawed_felt["final_tier"]
-        avatar.display(thawed_tier)
-        gui.update_telemetry(
-            vader_score=0.0,
-            current_tier=thawed_tier,
-            neuro_data=neuro.chemicals,
-            esteem_val=esteem.current_t_score,
-            affinity_data=affinity.themes,
-        )
-
-        transcript_snapshot = (snapshot or {}).get("transcript", [])
-        topic_snapshot = (snapshot or {}).get("session_topic", "")
-
-        if was_active and transcript_snapshot:
-            ai_curr_name = settings_manager.get("ai_name", "Calypso")
-            comp_curr_name = memory.core_facts.get("companion_name", "Companion")
-            gui.append_system_notice(
-                f"{notice_prefix}: Emotion engine & TTS restored. Distilling session summary for {ai_curr_name} & starting Deep_Mind hyper-decay."
-            )
-
-            def _distill_and_index_deep_mind():
-                summary_text = deep_mind_engine.summarize_session_for_calypso(
-                    transcript=transcript_snapshot,
-                    session_topic=topic_snapshot,
-                    ai_name=ai_curr_name,
-                    companion_name=comp_curr_name,
-                )
-                # 1. Bridge into prompt header for next 3 turns (with verbatim topic anchor)
-                deep_mind_engine.set_handoff_summary(summary_text, session_topic=topic_snapshot)
-
-                # 2. Index into Tier 2 ChromaDB long-term episodic memory
-                memory.record_deep_mind_summary(
-                    summary_text=summary_text,
-                    session_topic=topic_snapshot,
-                )
-
-                # 3. Anchor as a strictly alternating user -> assistant pair in Tier 1 Working Session History
-                # so Gemma 4's Jinja chat template never sees two consecutive `assistant` turns without a `user` turn.
-                now_epoch = round(time.time(), 2)
-                now_str = time.strftime("%Y-%m-%d %H:%M")
-                topic_clause = f" on \"{topic_snapshot}\"" if topic_snapshot else ""
-                conversation_history.append({
-                    "role": "user",
-                    "content": (
-                        f"[System Event: Deep Mind analytical stasis session concluded{topic_clause}. "
-                        f"Integrate what you and {comp_curr_name} just worked on into your active memory.]"
-                    ),
-                    "epoch": now_epoch,
-                    "timestamp": now_str,
-                })
-                conversation_history.append({
-                    "role": "assistant",
-                    "content": summary_text,
-                    "epoch": now_epoch,
-                    "timestamp": now_str,
-                })
-                memory.save_working_session(conversation_history)
-                gui.append_system_notice(f"🧠 [Deep Mind Memory Integrated]: {summary_text}")
-
-            deep_mind_distill_thread = threading.Thread(target=_distill_and_index_deep_mind, daemon=True)
-            deep_mind_distill_thread.start()
-        else:
-            gui.append_system_notice(
-                f"{notice_prefix}: Deep_Mind refractory hyper-decay started. Emotion engine & TTS restored."
-            )
-
-    def _toggle_deep_mind_tools():
-        new_state = deep_mind_engine.toggle_agent_tools()
-        state_lbl = (
-            "ENABLED (Python & OS Inspection + Direct File Write / Patch Tools)"
-            if new_state
-            else "DISABLED (Pure Code Review / Chat)"
-        )
-        gui.append_system_notice(f"🛠️ [Deep Mind Agent Tools]: {state_lbl}.")
-        return new_state
-
-    def _toggle_deep_mind_direct_write():
-        new_val = deep_mind_engine.toggle_direct_write()
-        deep_mind_agent.router.direct_write_enabled = new_val
-        if new_val:
-            gui.append_system_notice(
-                "✍️ [Deep Mind Direct Write]: ENABLED (Direct file creation & editing with mandatory backups in workspace/backup/)."
-            )
-        else:
-            gui.append_system_notice(
-                "🛡️ [Deep Mind Write Mode]: APPROVAL CARDS ONLY (File writes staged as manual Action Deck proposal cards)."
-            )
-        return new_val
-
-    def _undo_deep_mind_patch(prop: dict):
-        u_ok, u_msg = deep_mind_agent.router.restore_workspace_backup(prop)
-        if u_ok:
-            gui.append_system_notice(f"↩️ [Workspace Backup Restored]: {u_msg}")
-            deep_mind_engine.record_action_outcome(
-                f"User clicked UNDO and rolled back '{prop.get('rel_path')}' via workspace/backup/."
-            )
-        else:
-            gui.append_system_notice(f"⚠️ [Backup Restore Error]: {u_msg}")
-        return u_ok, u_msg
-
-    def _surface_deep_mind_patch_card(proposal: dict):
-        def _approve_patch(prop: dict):
-            ok, msg, bak_path = deep_mind_agent.router.apply_patch_proposal(prop)
-            if ok:
-                gui.append_system_notice(f"✓ [Deep Mind Patch Applied]: {msg}")
-                deep_mind_engine.record_action_outcome(f"User APPROVED and applied patch to '{prop.get('rel_path')}'. {msg}")
-            else:
-                gui.append_system_notice(f"⚠️ [Deep Mind Patch Error]: {msg}")
-                deep_mind_engine.record_action_outcome(f"Patch apply failed for '{prop.get('rel_path')}': {msg}")
-            return ok, msg, bak_path
-
-        def _reject_patch(prop: dict):
-            rel_p = prop.get("rel_path", "file")
-            gui.append_system_notice(f"✕ [Deep Mind Patch Declined]: Rejected proposed edit to '{rel_p}'.")
-            deep_mind_engine.record_action_outcome(f"User REJECTED proposed patch for '{rel_p}'.")
-
-        gui.append_deep_mind_patch_card(
-            proposal=proposal,
-            on_approve=_approve_patch,
-            on_reject=_reject_patch,
-            on_undo=_undo_deep_mind_patch,
-            already_applied=False,
-        )
-
-    def _surface_deep_mind_written_receipt(receipt: dict):
-        rel_p = receipt.get("rel_path", "file")
-        is_new = bool(receipt.get("is_new_file", False))
-        bak_p = receipt.get("backup_path")
-        bak_note = f" (backup → workspace/backup/{Path(bak_p).name})" if bak_p else " (new file created)"
-        action_verb = "Created" if is_new else "Updated"
-        gui.append_system_notice(f"✍️ [Deep Mind File Written]: {action_verb} `{rel_p}`{bak_note}")
-        gui.append_deep_mind_patch_card(
-            proposal=receipt,
-            on_undo=_undo_deep_mind_patch,
-            already_applied=True,
-        )
-
-    def _surface_deep_mind_command_card(cmd_proposal: dict):
-        def _approve_run_cmd(c_prop: dict):
-            res = deep_mind_agent.router.execute_approved_os_command(c_prop)
-            rc = res.get("returncode", -1)
-            icon = "✓" if res.get("ok") else "⚠️"
-            gui.append_system_notice(f"{icon} [Deep Mind Command Executed]: `$ {c_prop.get('command')}` (exit {rc})")
-            deep_mind_engine.record_action_outcome(
-                f"User APPROVED and executed command `{c_prop.get('command')}` -> exit code {rc}.\n"
-                f"Console output:\n{res.get('output', '')[:1600]}"
-            )
-            return res
-
-        def _reject_cmd(c_prop: dict):
-            cmd_s = c_prop.get("command", "")
-            gui.append_system_notice(f"✕ [Deep Mind Command Denied]: Declined `$ {cmd_s}`.")
-            deep_mind_engine.record_action_outcome(f"User DENIED proposed command `{cmd_s}`.")
-
-        def _send_cmd_output_to_gemma(c_prop: dict, res: dict):
-            cmd_s = c_prop.get("command", "")
-            rc = res.get("returncode", -1)
-            out_s = res.get("output", "")[:5000]
-            if not deep_mind_engine.is_active:
-                _engage_deep_mind_session(topic_hint=f"Command diagnostics: {cmd_s}")
-                _surface_deep_mind_card(0.75, start_active=True)
-            # Clear pending_action_notes since we are sending the full command output directly in this prompt
-            deep_mind_engine.consume_action_outcomes()
-            follow_up = (
-                f"Here is the output from running `{cmd_s}` (exit code {rc}). "
-                f"Analyze these results and advise on the next step:\n```\n{out_s}\n```"
-            )
-            gui.append_user_message(follow_up)
-            input_queue.put(follow_up)
-
-        gui.append_deep_mind_command_card(
-            cmd_proposal=cmd_proposal,
-            on_approve_run=_approve_run_cmd,
-            on_reject=_reject_cmd,
-            on_send_output=_send_cmd_output_to_gemma,
-        )
-
-    deep_mind_agent.router.on_patch_proposed = _surface_deep_mind_patch_card
-    deep_mind_agent.router.on_file_written = _surface_deep_mind_written_receipt
-    deep_mind_agent.router.on_command_proposed = _surface_deep_mind_command_card
-
-    def _surface_deep_mind_card(intensity_val: float, topic_hint: str = "", start_active: bool = False):
-        gui.append_deep_mind_card(
-            intensity=intensity_val,
-            temperature=deep_mind_engine.temperature,
-            start_active=start_active,
-            tools_enabled=deep_mind_engine.agent_tools_enabled,
-            direct_write_enabled=deep_mind_engine.direct_write_enabled,
-            on_engage=lambda: _engage_deep_mind_session(topic_hint=topic_hint),
-            on_decline=lambda: _conclude_deep_mind_session("🌿 [Deep Mind Grounded]"),
-            on_export=_export_deep_mind_session,
-            on_exit=lambda: _conclude_deep_mind_session("🌿 [Deep Mind Concluded]"),
-            on_toggle_tools=_toggle_deep_mind_tools,
-            on_toggle_direct_write=_toggle_deep_mind_direct_write,
-        )
-
     def _start_harmony_listening_session():
         if not music_manager or not music_manager.is_configured():
             gui.append_system_notice(
@@ -1615,15 +1017,10 @@ def main():
             return
         current_felt = homeostasis.resolve_felt_state(neuro, esteem, affinity)
         target_mood = (manual_persona_override or current_felt["final_tier"] or "eutierria").lower()
-        music_manager.prepare_mood_session(target_mood)
-        if music_manager.is_playing and music_manager.current_track:
-            track_title = music_manager.format_track_display(music_manager.current_track)
+        track_title = music_manager.play_mood_track(target_mood)
+        if track_title:
             gui.append_system_notice(
-                f"🎵 [Shared Listening Engaged]: 5-turn Harmony lock active — continuing '{track_title}'."
-            )
-        else:
-            gui.append_system_notice(
-                "🎵 [Shared Listening Engaged]: 5-turn Harmony lock active — Mini-Player ready (press ▶ Play or 📂 Open Music to start)."
+                f"🎵 [Shared Listening Engaged]: 5-turn Harmony lock active — now playing '{track_title}'."
             )
 
     def _stop_harmony_listening_session(notice_text: str = "🌿 [Harmony Concluded]: Shared listening stopped — refractory hyper-decay engaged."):
@@ -1651,12 +1048,6 @@ def main():
         elif c_theme == "Wonder":
             _surface_wonder_conclave_card(c_intensity)
             gui.append_system_notice(f"⚡ [Action Deck Restored]: Pending surge proposal for '{c_theme}' surfaced.")
-        elif c_theme == "Deep_Mind":
-            _surface_deep_mind_card(c_intensity, start_active=False)
-            gui.append_system_notice(f"⚡ [Action Deck Restored]: Pending surge proposal for '{c_theme}' surfaced.")
-        elif c_theme == "Arousal":
-            _surface_sensation_persona_card(c_intensity, label_val=c_label)
-            gui.append_system_notice(f"⚡ [Action Deck Restored]: Pending surge proposal for '{c_theme}' surfaced.")
         else:
             def _reboot_accept_commitment(th=c_theme):
                 affinity.commit_to_affinity(th, duration=5)
@@ -1680,14 +1071,6 @@ def main():
                 on_decline=_reboot_decline_commitment
             )
             gui.append_system_notice(f"⚡ [Action Deck Restored]: Pending surge proposal for '{c_theme}' surfaced.")
-
-    if deep_mind_engine.is_active:
-        avatar.display("gemma")
-        _surface_deep_mind_card(
-            max(0.75, affinity.themes.get("Deep_Mind", {}).get("intensity", 0.75)),
-            start_active=True,
-        )
-        gui.append_system_notice("🧠 [Action Deck Restored]: Active Deep Mind analytical stasis session resumed.")
 
     if affinity.pending_renewal_candidate:
         ren = affinity.pending_renewal_candidate
@@ -1763,18 +1146,9 @@ def main():
     active_study_theme = "Study Session"
     inquiry_card_active = False 
     last_interaction_time = time.time()
-    last_reverie_check_time = time.time()
-    short_reverie_card_active = False
     is_cycle_active = False
     pending_curiosity_proposal = None
     pending_goal_checkin = None
-    active_persistent_goal_card = None
-
-    def _build_default_goal_ack_note(goal_id: str) -> str:
-        g_obj = goal_manager.get_goal(goal_id)
-        if g_obj and (g_obj.get("is_financial_goal") or g_obj.get("financial_target_amount")):
-            return budget_manager.build_audit_goal_progress_note()
-        return f"Check-in engaged and acknowledged with {settings_manager.get('ai_name', 'Calypso')}."
 
     def _surface_goal_finale(goal_obj: dict, trigger_chat: bool = True):
         """
@@ -1789,7 +1163,6 @@ def main():
         def _on_goal_achieved():
             ok, msg, _ = goal_manager.complete_goal(g_id, final_note="Goal achieved at 100% final check-in!")
             gui.refresh_calendar_window()
-            gui.refresh_budget_window()
             if ok:
                 with neuro.lock:
                     neuro.chemicals['dopamine'] = min(1.0, neuro.chemicals.get('dopamine', 0.5) + 0.30)
@@ -1809,7 +1182,6 @@ def main():
         def _on_goal_extend():
             ok, msg, updated_g = goal_manager.extend_goal_deadline(g_id, extra_days=7)
             gui.refresh_calendar_window()
-            gui.refresh_budget_window()
             if ok and updated_g:
                 new_d = updated_g.get("target_date", "")
                 gui.append_system_notice(f"⏳ [Goal Extended]: '{g_title}' deadline pushed +7 days to {new_d}.")
@@ -1819,178 +1191,20 @@ def main():
                 )
 
         def _on_goal_discuss():
-            # Snooze the 100% card for 4 hours while replanning so it doesn't immediately re-insert or vanish forever
-            goal_manager.snooze_checkpoint(g_id, 100, minutes=240)
-            curr_ai_lbl = settings_manager.get("ai_name", "Calypso")
             input_queue.put(
-                f"[System Event: Your companion clicked 'Re-plan with {curr_ai_lbl}' on the 100% Goal Finale card for \"{g_title}\". "
+                f"[System Event: Your companion clicked 'Re-plan with Calypso' on the 100% Goal Finale card for \"{g_title}\". "
                 f"Ask what got in the way or how close they are, and help them adjust their game plan like a supportive, focused partner.]"
             )
-
-        def _on_goal_snooze():
-            goal_manager.snooze_checkpoint(g_id, 100, minutes=720)
-            gui.append_system_notice(f"⏳ [100% Goal Check-in Snoozed]: '{g_title}' finale card snoozed for 12 hours.")
 
         gui.append_goal_finale_card(
             goal=goal_obj,
             on_achieved=_on_goal_achieved,
             on_extend=_on_goal_extend,
-            on_discuss=_on_goal_discuss,
-            on_snooze=_on_goal_snooze
+            on_discuss=_on_goal_discuss
         )
         gui.append_system_notice(f"🏁 [100% Goal Check-in]: '{g_title}' has reached its deadline! Finale card surfaced on Action Deck.")
         if trigger_chat:
-            goal_manager.mark_checkpoint_engaged(g_id, 100)
             input_queue.put(goal_manager.build_finale_checkin_prompt(goal_obj))
-
-    def _apply_life_quest_limbic_boost():
-        """Applies a warm neurochemical and affinity lift when a real-world quest is completed."""
-        with neuro.lock:
-            neuro.chemicals["dopamine"] = min(1.0, neuro.chemicals.get("dopamine", 0.5) + 0.25)
-            neuro.chemicals["oxytocin"] = min(1.0, neuro.chemicals.get("oxytocin", 0.5) + 0.22)
-            neuro.chemicals["endorphins"] = min(1.0, neuro.chemicals.get("endorphins", 0.3) + 0.18)
-            neuro.chemicals["serotonin"] = min(1.0, neuro.chemicals.get("serotonin", 0.5) + 0.15)
-            neuro.calculate_valence()
-            neuro.save_state()
-        esteem.current_t_score = min(80.0, esteem.current_t_score + 2.5)
-        affinity.add_charge("Harmony", 0.22)
-        affinity.add_charge("Wonder", 0.15)
-
-    def _archive_quest_photo_to_scrapbook(src_path: Path, quest_title: str, vision_desc: str) -> Path | None:
-        """
-        Copies a user's uploaded quest photo into `IMAGES_OUTPUT_DIR` (leaving their original file
-        untouched) and registers metadata in `gallery_history.json` under 'Shared Moments'.
-        """
-        try:
-            config.IMAGES_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-            ext = src_path.suffix.lower()
-            if media_processor and ext in media_processor.camera_raw_extensions:
-                converted = media_processor.convert_raw_to_rgb(src_path)
-                if not converted or not converted.exists():
-                    return None
-                dest_candidate = config.IMAGES_OUTPUT_DIR / f"quest_{int(time.time())}_{src_path.stem}.jpg"
-                dest_path = media_processor._get_unique_path(dest_candidate)
-                shutil.move(str(converted), str(dest_path))
-            else:
-                dest_candidate = config.IMAGES_OUTPUT_DIR / f"quest_{int(time.time())}_{src_path.name}"
-                dest_path = media_processor._get_unique_path(dest_candidate) if media_processor else dest_candidate
-                shutil.copy2(str(src_path), str(dest_path))
-
-            gallery_file = memory.memory_dir / "gallery_history.json"
-            history_list = []
-            if gallery_file.exists():
-                try:
-                    with open(gallery_file, "r", encoding="utf-8") as f:
-                        loaded_gal = json.load(f)
-                        if isinstance(loaded_gal, list):
-                            history_list = loaded_gal
-                except Exception:
-                    history_list = []
-
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-            history_list.append(
-                {
-                    "file_name": dest_path.name,
-                    "file_path": str(dest_path),
-                    "timestamp": now_str,
-                    "prompt": f"Real-World Quest: {quest_title}",
-                    "metadata": {
-                        "origin": "life_quest",
-                        "tier": "Adventure",
-                        "scrapbook_title": f"🧭 {quest_title}",
-                        "scrapbook_caption": vision_desc,
-                    },
-                }
-            )
-            tmp_gal = gallery_file.with_suffix(".tmp")
-            with open(tmp_gal, "w", encoding="utf-8") as f:
-                json.dump(history_list, f, indent=2)
-            os.replace(tmp_gal, gallery_file)
-            return dest_path
-        except Exception as e:
-            logger.warning(f"[LifeQuests] Could not archive quest photo to scrapbook: {e}")
-            return None
-
-    def _surface_life_quest_card(quest_obj: dict):
-        """Pins the persistent Real-World Life Quest card onto the Action Deck."""
-        if not quest_obj:
-            return
-        q_title = str(quest_obj.get("title") or "Real-World Adventure")
-
-        def _on_quest_upload_photo(photo_path: Path):
-            def _photo_worker():
-                if not photo_path or not photo_path.exists():
-                    gui.set_life_quest_card_listening(False, "⚠️ File not found — please choose another photo.")
-                    return
-
-                description = ""
-                if media_processor:
-                    with gpu_vram_lock:
-                        description = media_processor.run_analysis(photo_path, mode="describe")
-
-                if not description or description.startswith("Error:") or description.startswith("[Notice: Vision analysis failed"):
-                    description = f"A photo shared from the real-world adventure '{q_title}' ({photo_path.name})."
-
-                archived = _archive_quest_photo_to_scrapbook(photo_path, q_title, description)
-
-                from modules.games.bankroll_manager import get_card_bankroll_manager
-                bankroll_mgr = get_card_bankroll_manager()
-                receipt = life_quest_engine.complete_active_quest(
-                    method="photo",
-                    summary=description,
-                    photo_path=str(archived or photo_path),
-                    bankroll_manager=bankroll_mgr,
-                )
-                if not receipt:
-                    return
-
-                _apply_life_quest_limbic_boost()
-                awarded = receipt["chips_awarded"]
-                gui.complete_life_quest_card_animation(f"🏆 Photo Shared! +{awarded:,} Chips Awarded!")
-                gui.root.after(
-                    0,
-                    lambda: gui.append_system_notice(
-                        f"🪙 [Quest Complete — +{awarded:,} Chips]: {receipt['reward_message']}"
-                    ),
-                )
-                input_queue.put(
-                    f"[System Event: Your companion just completed the real-world adventure \"{q_title}\" and uploaded "
-                    f"a photo ('{photo_path.name}') to share the experience with you! "
-                    f"Visual details of their photo:\n\"{description}\"\n"
-                    f"React warmly, enthusiastically, and observantly to the specific details in their photo and celebrate "
-                    f"that they went out and experienced it. Never mention chip counts, cards, or UI buttons.]"
-                )
-
-            threading.Thread(target=_photo_worker, daemon=True).start()
-
-        def _on_quest_discuss():
-            curr_ai = settings_manager.get("ai_name", "Calypso")
-            discuss_prompt = life_quest_engine.begin_adventure_discussion(ai_name=curr_ai)
-            if discuss_prompt:
-                input_queue.put(discuss_prompt)
-
-        def _on_quest_decline():
-            declined = life_quest_engine.decline_active_quest()
-            if declined:
-                gui.append_system_notice(
-                    f"🌿 [Real-World Quest Declined]: '{declined.get('title', q_title)}' cleared from Action Deck."
-                )
-
-        gui.append_life_quest_card(
-            quest=quest_obj,
-            on_upload_photo=_on_quest_upload_photo,
-            on_discuss=_on_quest_discuss,
-            on_decline=_on_quest_decline,
-        )
-
-    # Restore any persistent active Life Quest card from previous session onto the Action Deck
-    if life_quest_engine.has_active_quest():
-        restored_q = life_quest_engine.get_active_quest()
-        if restored_q:
-            _surface_life_quest_card(restored_q)
-            gui.append_system_notice(
-                f"🧭 [Action Deck Restored]: Active real-world quest '{restored_q.get('title')}' surfaced."
-            )
 
     def engage_study_session(theme: str = "Research Discussion"):
         nonlocal study_turns_remaining, is_study_session_active, manual_persona_override, active_study_theme
@@ -2006,142 +1220,11 @@ def main():
             neuro.calculate_valence()
             neuro.save_state()
         gui.append_system_notice(f"📖 [{theme} Engaged]: 5-turn Thoughtful persona lock active.")
-
-    def process_research_queue_item(item_id: str, on_complete=None):
-        """
-        Executes a single queued Web Research / Scraper / Recipe item (`item_id`),
-        updating neurochemistry, Cookbook Recipe Vault (if Recipe), or surfacing an
-        Epistemic Research Dossier Card on the Action Deck (if General Research).
-        """
-        item = web_research.get_queue_item(item_id)
-        if not item:
-            if callable(on_complete):
-                on_complete({"success": False, "error": "Item not found"})
-            return
-
-        target_name = item.get("target", "Queued Target")
-        ai_n = settings_manager.get("ai_name", "Calypso")
-        gui.root.after(0, lambda: gui.append_system_notice(
-            f"🌐 [Research Queue]: {ai_n} is scraping & analyzing '{target_name}'..."
-        ))
-        gui.refresh_research_queue_window()
-
-        with neuro.lock:
-            neuro.chemicals['acetylcholine'] = min(1.0, neuro.chemicals.get('acetylcholine', 0.5) + 0.25)
-            neuro.chemicals['dopamine'] = min(1.0, neuro.chemicals.get('dopamine', 0.5) + 0.15)
-            neuro.calculate_valence()
-            neuro.save_state()
-        affinity.add_charge("Curiosity", 0.25)
-        avatar.display("thoughtful")
-
-        res = web_research.execute_queue_item(
-            item_id=item_id,
-            nutrition_manager=nutrition_manager,
-            library_engine=library_engine
-        )
-        gui.refresh_research_queue_window()
-
-        if not res.get("success"):
-            err = res.get("error", "Unknown error")
-            gui.root.after(0, lambda: gui.append_system_notice(f"⚠️ [Research Queue]: {err}"))
-            if callable(on_complete):
-                on_complete(res)
-            return
-
-        with neuro.lock:
-            neuro.chemicals['dopamine'] = min(1.0, neuro.chemicals.get('dopamine', 0.5) + 0.25)
-            neuro.chemicals['serotonin'] = min(1.0, neuro.chemicals.get('serotonin', 0.5) + 0.20)
-            neuro.calculate_valence()
-            neuro.save_state()
-        esteem.current_t_score = min(80.0, esteem.current_t_score + 2.5)
-
-        if res.get("mode") == "recipe":
-            rec = res.get("recipe_data", {})
-            gui.refresh_nutrition_window()
-            gui.root.after(0, lambda: gui.append_system_notice(
-                f"🥗 [Recipe Extracted -> Cookbook Vault]: '{rec.get('title', target_name)}' "
-                f"({rec.get('calories', 0)} kcal | {rec.get('protein_g', 0)}g P / {rec.get('carbs_g', 0)}g C / {rec.get('fat_g', 0)}g F) "
-                f"saved to Recipe Vault & Aldi Price Pantry!"
-            ))
-        else:
-            synthesis = res.get("synthesis", {})
-            q_topic = synthesis.get("topic", target_name)
-            conf = synthesis.get("confidence_score", 0.75)
-            distilled_thought = (
-                curiosity_engine.distill_research_thought(synthesis, fallback_topic=q_topic)
-                if curiosity_engine else ""
-            )
-            if curiosity_engine:
-                curiosity_engine.record_searched_topic(q_topic, outcome="searched")
-
-            def _discuss_cb():
-                if library_engine:
-                    library_engine.index_research_entry(
-                        topic=q_topic,
-                        vetted_text=synthesis.get("vetted_consensus", ""),
-                        sources=synthesis.get("sources", [])
-                    )
-                    gui.append_system_notice(f"📚 [Library]: Vetted findings for '{q_topic}' indexed into ChromaDB.")
-                if conf >= 0.70 and curiosity_engine:
-                    curiosity_engine.seed_companion_interest(
-                        topic=q_topic,
-                        domain="research",
-                        inspiration_source="Web Research Queue",
-                        initial_thought=distilled_thought,
-                        shared_with_user=True,
-                    )
-                engage_study_session("Web Research")
-                v_text = synthesis.get("vetted_consensus", "")
-                input_queue.put(
-                    f"[System Notice: You just completed queued online research regarding '{q_topic}'. "
-                    f"Here is your audited consensus synthesis:\n{v_text}\n\n"
-                    f"Share these key findings with your companion in your signature perceptive, thoughtful voice.]"
-                )
-
-            def _save_cb():
-                if library_engine:
-                    library_engine.index_research_entry(
-                        topic=q_topic,
-                        vetted_text=synthesis.get("vetted_consensus", ""),
-                        sources=synthesis.get("sources", [])
-                    )
-                    gui.append_system_notice(f"📚 [Library]: Vetted findings for '{q_topic}' indexed into ChromaDB.")
-                if conf >= 0.70 and curiosity_engine:
-                    curiosity_engine.seed_companion_interest(
-                        topic=q_topic,
-                        domain="research",
-                        inspiration_source="Web Research Queue",
-                        initial_thought=distilled_thought,
-                        shared_with_user=False,
-                    )
-
-            def _reject_cb():
-                if library_engine:
-                    library_engine.delete_research_entry(q_topic)
-                if curiosity_engine:
-                    curiosity_engine.record_proposal_feedback(q_topic, outcome="rejected", cooldown_days=28)
-                gui.append_system_notice(f"✕ [Research Discarded]: '{q_topic}' rejected.")
-
-            gui.root.after(0, lambda: gui.append_research_proposal_card(
-                research_data=synthesis,
-                on_discuss=_discuss_cb,
-                on_save_library=_save_cb,
-                on_reject=_reject_cb
-            ))
-            gui.root.after(0, lambda: gui.append_system_notice(
-                f"✓ [Queue Research Complete]: '{q_topic}' ({int(conf * 100)}% consensus). Dossier surfaced on Action Deck."
-            ))
-
-        if callable(on_complete):
-            on_complete(res)
-
-    gui.on_process_research_queue_item = process_research_queue_item
     
     def run_emotion_cycle(stimulus_text: str, is_init: bool = False):
         nonlocal conversation_history, manual_persona_override, turns_since_digestion, dynamic_idle_delay
         nonlocal active_reverie_mode, active_ambiguity_context, study_turns_remaining, is_study_session_active, active_study_theme
-        nonlocal inquiry_card_active, pending_curiosity_proposal, pending_goal_checkin, active_persistent_goal_card
-        nonlocal last_reverie_check_time, short_reverie_card_active
+        nonlocal inquiry_card_active, pending_curiosity_proposal, pending_goal_checkin
         turns_since_digestion += 1
 
         # Intercept legacy or queued email notices so they never appear in GUI chat
@@ -2191,9 +1274,14 @@ def main():
                 stimulus_text = f"[CREATE_SCENARIO: {concept}] {stimulus_text}"
 
         # 1. DEVELOPER SLASH COMMAND INTERCEPTOR
-        if stimulus_text.startswith("/tokenizer") or stimulus_text.startswith("/tokens"):
-            gui.open_tokenizer_window()
-            gui.append_system_notice("🧮 [System]: Opened Context Window Tokenizer & Prompt Anatomy Analyzer.")
+        if stimulus_text.startswith("/help"):
+            gui.root.after(0, lambda: gui.open_help_window("Developer Slash Commands"))
+            gui.append_system_notice("📖 [System]: Opened Developer Slash Commands & User Manual.")
+            return
+
+        if stimulus_text.startswith("/about") or stimulus_text.startswith("/license"):
+            gui.root.after(0, lambda: gui.open_help_window("About & License"))
+            gui.append_system_notice("ℹ️ [System]: Opened About Calypso, MIT License & Non-Sentience Notice.")
             return
 
         if stimulus_text.startswith("/debug"):
@@ -2210,109 +1298,7 @@ def main():
             )
             gui.append_system_notice(f"📋 [Debug]: Diagnostic blackbox written to '{dump_file.name}'.")
             return
-                
-        if stimulus_text.startswith("/reverie"):
-            rev_parts = stimulus_text.strip().split()
-            if len(rev_parts) > 1 and rev_parts[1].lower() == "status":
-                st = macro_reverie.get_status()
-                pend_str = f" • Pending: '{st['pending_archetype']}'" if st["pending_archetype"] else " • Pending: None"
-                gui.append_system_notice(
-                    f"🌿 [Macro Reverie]: {st['rounds_recorded']}/{st['cycle_length']} turns recorded "
-                    f"(Completed cycles: {st['completed_cycles']}){pend_str}"
-                )
-                return
-
-            macro_reverie.force_queue_reverie(neuro, esteem, affinity)
-            macro_payload = macro_reverie.get_pending_reverie(ai_name=ai_name)
-            if macro_payload:
-                macro_arch = macro_payload.get("archetype", "grounded_equilibrium")
-                short_reverie_card_active = True
-                last_reverie_check_time = time.time()
-
-                def _on_accept_forced_macro(p=macro_payload["reverie_prompt"], arch=macro_arch):
-                    nonlocal short_reverie_card_active
-                    short_reverie_card_active = False
-                    macro_reverie.clear_pending_reverie()
-                    macro_reverie.apply_acceptance_somatic_shift(arch, neuro, affinity)
-                    shift_felt = homeostasis.resolve_felt_state(neuro, esteem, affinity)
-                    gui.update_telemetry(
-                        vader_score=0.0,
-                        current_tier=manual_persona_override or shift_felt["final_tier"],
-                        neuro_data=neuro.chemicals,
-                        esteem_val=esteem.current_t_score,
-                        affinity_data=affinity.themes
-                    )
-                    input_queue.put(p)
-
-                def _on_ignore_forced_macro():
-                    nonlocal last_reverie_check_time, short_reverie_card_active
-                    macro_reverie.clear_pending_reverie()
-                    last_reverie_check_time = time.time()
-                    short_reverie_card_active = False
-
-                gui.append_reverie_proposal_card(
-                    note_text=macro_payload["note_text"],
-                    on_accept=_on_accept_forced_macro,
-                    on_ignore=_on_ignore_forced_macro,
-                    header_text="🌿 DEEP REVERIE // HEART-TO-HEART",
-                    accept_text="Check In 💬"
-                )
-            return
-
-        if stimulus_text.startswith("/quest"):
-            q_parts = stimulus_text.strip().split()
-            sub_cmd = q_parts[1].lower() if len(q_parts) > 1 else ""
-            if sub_cmd == "status":
-                st = life_quest_engine.get_status()
-                act_s = f" • Active: '{st['active_quest_title']}'" if st["active_quest_title"] else ""
-                pend_s = f" • Pending Reverie: '{st['pending_reverie_title']}'" if st["pending_reverie_title"] else ""
-                gui.append_system_notice(
-                    f"🧭 [Life Quests]: {st['rounds_since_last_quest']}/{st['cycle_length']} rounds "
-                    f"(Catalog: {st['catalog_count']} • Completed: {st['completed_count']} • Reward: +{st['reward_chips']} chips)"
-                    f"{act_s}{pend_s}"
-                )
-                return
-
-            if life_quest_engine.has_active_quest():
-                active_q = life_quest_engine.get_active_quest()
-                _surface_life_quest_card(active_q)
-                gui.append_system_notice(
-                    f"🧭 [Life Quests]: Active quest '{active_q.get('title')}' is already pinned on the Action Deck."
-                )
-                return
-
-            life_quest_engine.force_queue_quest_reverie(curiosity_engine=curiosity_engine, use_llm=False)
-            q_payload = life_quest_engine.get_pending_reverie(ai_name=ai_name)
-            if q_payload:
-                short_reverie_card_active = True
-                last_reverie_check_time = time.time()
-
-                def _on_accept_forced_quest(p=q_payload["reverie_prompt"]):
-                    nonlocal short_reverie_card_active
-                    short_reverie_card_active = False
-                    accepted_q = life_quest_engine.accept_reverie_into_active_quest()
-                    if accepted_q:
-                        _surface_life_quest_card(accepted_q)
-                        affinity.add_charge("Curiosity", 0.14)
-                        affinity.add_charge("Harmony", 0.10)
-                    input_queue.put(p)
-
-                def _on_ignore_forced_quest():
-                    nonlocal last_reverie_check_time, short_reverie_card_active
-                    life_quest_engine.ignore_pending_reverie(cooldown_rounds=25)
-                    last_reverie_check_time = time.time()
-                    short_reverie_card_active = False
-
-                gui.append_reverie_proposal_card(
-                    note_text=q_payload["note_text"],
-                    on_accept=_on_accept_forced_quest,
-                    on_ignore=_on_ignore_forced_quest,
-                    header_text="🧭 IDLE REVERIE // REAL-WORLD SPARK",
-                    accept_text="Hear Idea 💬",
-                    secondary_text="Maybe Later ✕",
-                )
-            return
-                                
+                    
         if stimulus_text.startswith("/scan"):
             parts = stimulus_text.strip().split()
             target = parts[1].lower() if len(parts) > 1 else "all"
@@ -2329,10 +1315,7 @@ def main():
                 target_state = parts[1].lower()
                 if target_state in ["reset", "auto", "clear"]:
                     manual_persona_override = None
-                    if deep_mind_engine.is_active:
-                        _conclude_deep_mind_session("🌿 [Deep Mind Concluded]")
-                    else:
-                        gui.append_system_notice("⚙️ [System: Manual persona override CLEARED. Dynamic homeostasis resumed.]")
+                    gui.append_system_notice("⚙️ [System: Manual persona override CLEARED. Dynamic homeostasis resumed.]")
                 else:
                     manual_persona_override = target_state
                     avatar.display(target_state)
@@ -2422,192 +1405,25 @@ def main():
                             _surface_goal_finale(g_obj, trigger_chat=True)
                         else:
                             goal_manager.mark_checkpoint_surfaced(g_obj["id"], pct_val)
-                            active_persistent_goal_card = (g_obj["id"], pct_val)
                             payload = goal_manager.build_reverie_checkin_payload(g_obj, cp_obj, ai_name=ai_name)
 
                             def _accept_forced(p=payload["reverie_prompt"], gid=g_obj["id"], p_pct=pct_val):
-                                nonlocal pending_goal_checkin, active_persistent_goal_card
-                                active_persistent_goal_card = None
-                                goal_manager.mark_checkpoint_engaged(gid, p_pct)
-                                pending_goal_checkin = {"goal_id": gid, "pct": p_pct, "awaiting_ack": True}
+                                nonlocal pending_goal_checkin
+                                pending_goal_checkin = {"goal_id": gid, "pct": p_pct}
                                 input_queue.put(p)
 
-                            def _complete_forced(gid=g_obj["id"], p_pct=pct_val):
-                                nonlocal pending_goal_checkin, active_persistent_goal_card
-                                active_persistent_goal_card = None
-                                note = _build_default_goal_ack_note(gid)
-                                ok_c, _, _ = goal_manager.record_progress(gid, note, checkpoint_pct=p_pct)
-                                if pending_goal_checkin and pending_goal_checkin.get("goal_id") == gid and pending_goal_checkin.get("pct") == p_pct:
-                                    pending_goal_checkin = None
-                                if ok_c:
-                                    gui.refresh_calendar_window()
-                                    gui.refresh_budget_window()
-                                    gui.append_system_notice(f"🎯 [{p_pct}% Check-in Completed]: Marked complete in Goal Tracker.")
-
                             def _ignore_forced(gid=g_obj["id"], p_pct=pct_val):
-                                nonlocal active_persistent_goal_card
-                                active_persistent_goal_card = None
                                 goal_manager.snooze_checkpoint(gid, p_pct, minutes=30)
 
                             gui.append_reverie_proposal_card(
                                 note_text=payload["note_text"],
                                 on_accept=_accept_forced,
-                                on_ignore=_ignore_forced,
-                                on_complete=_complete_forced,
-                                complete_text="✓ Done",
-                                header_text=f"🎯 MANDATORY {pct_val}% GOAL CHECK-IN",
-                                accept_text="Report Progress 💬",
-                                secondary_text="Snooze 30m ⏳",
-                                persistent=True
+                                on_ignore=_ignore_forced
                             )
                 else:
                     gui.append_system_notice(goal_manager.format_goals_summary())
             else:
                 gui.append_system_notice(goal_manager.format_goals_summary())
-            return
-
-        if (
-            stimulus_text.startswith("/holdem")
-            or stimulus_text.startswith("/poker")
-            or stimulus_text.startswith("/blackjack")
-            or stimulus_text.startswith("/bj")
-            or stimulus_text.startswith("/cards")
-        ):
-            from modules.games.bankroll_manager import get_card_bankroll_manager
-            card_bankroll = get_card_bankroll_manager()
-            parts = stimulus_text.strip().split(maxsplit=1)
-            cmd_l = parts[0].strip().lower()
-            arg_l = parts[1].strip().lower() if len(parts) > 1 else ""
-            if cmd_l == "/cards" or arg_l in ("stats", "status", "bankroll", "winnings", "wallet"):
-                gui.append_system_notice(card_bankroll.format_status_banner())
-            elif arg_l in ("reload", "rebuy"):
-                _, _, r_msg = card_bankroll.claim_house_reload()
-                gui.append_system_notice(f"🪙 [Card Engine]: {r_msg}")
-            elif cmd_l in ("/blackjack", "/bj"):
-                gui.open_blackjack_window()
-                gui.append_system_notice(f"🂡 [Card Lounge]: Opened Vegas 6-Deck Blackjack ({card_bankroll.format_status_banner()})")
-            else:
-                gui.open_holdem_window()
-                gui.append_system_notice(f"🃏 [Card Lounge]: Opened Heads-Up Texas Hold'em ({card_bankroll.format_status_banner()})")
-            return
-
-        if stimulus_text.startswith("/budget"):
-            parts = stimulus_text.strip().split(maxsplit=1)
-            if len(parts) == 1:
-                gui.open_budget_window()
-                gui.append_system_notice("💰 [System]: Opened Deterministic Budget & Financial Overseer window.")
-                return
-
-            arg = parts[1].strip()
-            arg_l = arg.lower()
-            if arg_l in ("open", "window", "ui", "gui"):
-                gui.open_budget_window()
-                gui.append_system_notice("💰 [System]: Opened Deterministic Budget & Financial Overseer window.")
-            elif arg_l in ("status", "summary", "check"):
-                gui.append_system_notice(budget_manager.format_ledger_summary())
-            elif arg_l in ("rollover", "sweep"):
-                ok, msg, _ = budget_manager.sweep_excess_into_savings()
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"🏦 [Savings Rollover]: {msg}")
-            elif arg_l.startswith("billcheck") or arg_l.startswith("bill"):
-                sub_q = arg.split(maxsplit=1)[1].strip() if len(arg.split()) > 1 else ""
-                bill_info = budget_manager.force_trigger_bill_checkin(sub_q)
-                if not bill_info:
-                    gui.append_system_notice("⚠️ [Bill Radar]: No unpaid bill category available to trigger check-in.")
-                else:
-                    b_payload = budget_manager.build_bill_reverie_payload(bill_info, ai_name=ai_name)
-                    b_month = bill_info.get("month_key")
-
-                    def _quick_pay_bill(cat_n, amt_v, mk=b_month):
-                        ok_p, msg_p, _ = budget_manager.log_expense(
-                            cat_n, amt_v, description=f"Monthly {cat_n} Bill", month_key=mk
-                        )
-                        if ok_p:
-                            gui.refresh_budget_window()
-                            gui.refresh_calendar_window()
-                            gui.append_system_notice(f"💰 [Bill Paid & Logged]: {msg_p}")
-                        return ok_p
-
-                    gui.append_reverie_proposal_card(
-                        note_text=b_payload["note_text"],
-                        on_accept=lambda p=b_payload["reverie_prompt"]: input_queue.put(p),
-                        on_ignore=lambda cn=bill_info["category"], mk=b_month: budget_manager.snooze_bill_checkin(cn, hours=4.0, month_key=mk),
-                        header_text="💳 MANDATORY BILL DUE CHECK-IN",
-                        accept_text="Discuss Bill 💬",
-                        secondary_text="Snooze 4h ⏳",
-                        persistent=True,
-                        on_quick_log_bill=_quick_pay_bill,
-                        bill_info=bill_info
-                    )
-                    gui.refresh_calendar_window()
-                    gui.refresh_budget_window()
-                    gui.append_system_notice(f"💳 [Bill Radar]: Surfaced persistent check-in card for '{bill_info['category']}'.")
-            elif arg_l.startswith("due "):
-                payload = arg[4:].strip()
-                ok, msg = budget_manager.parse_and_set_bill_due_tag(payload)
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"📅 [Bill Due Radar]: {msg}")
-            elif arg_l.startswith("log "):
-                payload = arg[4:].strip()
-                ok, msg, _ = budget_manager.parse_and_log_tag(payload)
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"💰 [Budget Ledger]: {msg}")
-            elif arg_l.startswith("set "):
-                payload = arg[4:].strip()
-                ok, msg = budget_manager.parse_and_set_budget_tag(payload)
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"💰 [Budget Limit]: {msg}")
-            elif arg_l.startswith("addcat "):
-                payload = arg[7:].strip()
-                cat_parts = [p.strip() for p in payload.split("|")]
-                c_name = cat_parts[0]
-                c_lim = cat_parts[1] if len(cat_parts) > 1 else "0.00"
-                c_due = cat_parts[2] if len(cat_parts) > 2 else None
-                ok, msg = budget_manager.add_category(c_name, monthly_limit=c_lim, due_day=c_due)
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"🏷️ [Budget Category]: {msg}")
-            else:
-                gui.open_budget_window()
-                gui.append_system_notice(budget_manager.format_ledger_summary())
-            return
-
-        if stimulus_text.startswith("/meals") or stimulus_text.startswith("/nutrition") or stimulus_text.startswith("/aldi"):
-            parts = stimulus_text.strip().split(maxsplit=1)
-            if len(parts) == 1:
-                gui.open_nutrition_window()
-                gui.append_system_notice("🥗 [System]: Opened Deterministic Nutrition Advisor, Cookbook Vault & Aldi Meal Planner.")
-                return
-
-            arg = parts[1].strip()
-            arg_l = arg.lower()
-            if arg_l in ("open", "window", "ui", "gui"):
-                gui.open_nutrition_window()
-                gui.append_system_notice("🥗 [System]: Opened Deterministic Nutrition Advisor, Cookbook Vault & Aldi Meal Planner.")
-            elif arg_l in ("status", "summary", "check"):
-                gui.append_system_notice(nutrition_manager.format_nutrition_summary())
-            elif arg_l.startswith("aldi "):
-                payload = arg[5:].strip()
-                ok, msg, _ = nutrition_manager.parse_and_save_aldi_item_tag(payload)
-                gui.refresh_nutrition_window()
-                gui.append_system_notice(f"🏪 [Aldi Pantry]: {msg}")
-            elif arg_l.startswith("recipe "):
-                payload = arg[7:].strip()
-                ok, msg, _ = nutrition_manager.parse_and_save_recipe_tag(payload)
-                gui.refresh_nutrition_window()
-                gui.append_system_notice(f"📖 [Recipe Vault]: {msg}")
-            elif arg_l.startswith("plan "):
-                payload = arg[5:].strip()
-                ok, msg = nutrition_manager.parse_and_assign_meal_tag(payload)
-                gui.refresh_nutrition_window()
-                gui.append_system_notice(f"📅 [Meal Planner]: {msg}")
-            else:
-                gui.open_nutrition_window()
-                gui.append_system_notice(nutrition_manager.format_nutrition_summary())
             return
 
         if stimulus_text.startswith("/playmusic"):
@@ -2794,69 +1610,11 @@ def main():
             threading.Thread(target=_poetry_worker, daemon=True).start()
             return
 
-        # 1.09 WEB RESEARCH & SCRAPER QUEUE INTERCEPTOR (/queue or /que)
-        if stimulus_text.startswith("/queue") or stimulus_text.startswith("/que"):
-            parts = stimulus_text.strip().split(maxsplit=1)
-            if len(parts) <= 1 or parts[1].strip().lower() in ("open", "show", "window", "list"):
-                gui.open_research_queue_window()
-                pending_n = web_research.get_pending_count()
-                gui.append_system_notice(
-                    f"🌐 [Research Queue]: Opened Web Research, Domain Scraper & Recipe Queue ({pending_n} pending)."
-                )
-                return
-
-            arg_str = parts[1].strip()
-            arg_low = arg_str.lower()
-
-            if arg_low in ("next", "step"):
-                nxt = web_research.get_next_pending_item()
-                if not nxt:
-                    gui.append_system_notice("🌐 [Research Queue]: No pending items in queue.")
-                else:
-                    threading.Thread(
-                        target=lambda: process_research_queue_item(nxt["id"]),
-                        daemon=True
-                    ).start()
-                return
-
-            if arg_low in ("run", "all", "process", "start"):
-                pending_items = web_research.get_queue_items(status_filter="pending")
-                if not pending_items:
-                    gui.append_system_notice("🌐 [Research Queue]: No pending items to process.")
-                    return
-
-                def _batch_q_worker():
-                    while True:
-                        nxt_it = web_research.get_next_pending_item()
-                        if not nxt_it:
-                            break
-                        process_research_queue_item(nxt_it["id"])
-
-                threading.Thread(target=_batch_q_worker, daemon=True).start()
-                return
-
-            # Check for explicit mode prefix: `/queue recipe <url>` or `/queue research <topic>`
-            q_mode = "auto"
-            q_target = arg_str
-            sub_parts = arg_str.split(maxsplit=1)
-            if len(sub_parts) == 2 and sub_parts[0].lower() in ("recipe", "research", "auto", "add"):
-                if sub_parts[0].lower() in ("recipe", "research", "auto"):
-                    q_mode = sub_parts[0].lower()
-                q_target = sub_parts[1].strip()
-
-            ok, msg, added_item = web_research.add_queue_item(target=q_target, mode=q_mode)
-            gui.append_system_notice(f"🌐 [Research Queue]: {msg}")
-            gui.refresh_research_queue_window()
-            return
-
         # 1.1 AUTONOMOUS WEB RESEARCH INTERCEPTOR
         if stimulus_text.startswith("/research") or stimulus_text.startswith("/search"):
             parts = stimulus_text.strip().split(maxsplit=1)
             if len(parts) <= 1:
-                gui.append_system_notice("🔍 [Research]: Usage: /research <topic or URL> (or /queue to open the Scraper Queue)")
-                return
-            if parts[1].strip().lower() in ("queue", "que"):
-                gui.open_research_queue_window()
+                gui.append_system_notice("🔍 [Research]: Usage: /research <topic or question to investigate>")
                 return
                 
             query_target = parts[1].strip()
@@ -2908,13 +1666,6 @@ def main():
 
                 esteem.current_t_score = min(80.0, esteem.current_t_score + 3.0)
 
-                distilled_thought = (
-                    curiosity_engine.distill_research_thought(synthesis, fallback_topic=query_target)
-                    if curiosity_engine else ""
-                )
-                if curiosity_engine:
-                    curiosity_engine.record_searched_topic(query_target, outcome="searched")
-
                 # Callbacks for Proposal Card Actions
                 def _discuss_callback():
                     # Save to library upon engagement so ChromaDB has the context ready for RAG retrieval
@@ -2932,9 +1683,9 @@ def main():
                             topic=query_target,
                             domain="research",
                             inspiration_source="Audited Web Research",
-                            initial_thought=distilled_thought,
-                            shared_with_user=True,
+                            initial_thought=f"Verified online research consensus ({int(conf * 100)}%)."
                         )
+                        curiosity_engine.record_proposal_feedback(query_target, outcome="accepted")
 
                     # Lock into Thoughtful persona for 5 turns
                     engage_study_session("Web Research")
@@ -2961,9 +1712,9 @@ def main():
                             topic=query_target,
                             domain="research",
                             inspiration_source="Audited Web Research",
-                            initial_thought=distilled_thought,
-                            shared_with_user=False,
+                            initial_thought=f"Verified online research consensus ({int(conf * 100)}%)."
                         )
+                        curiosity_engine.record_proposal_feedback(query_target, outcome="accepted")
 
                 def _reject_callback():
                     # Purge from library so database is not polluted
@@ -2989,7 +1740,7 @@ def main():
         # 1.25 SIDE WINDOW VIEWER & DIGITAL SCRAPBOOK
         if stimulus_text.startswith("/scrap_book") or stimulus_text.startswith("/scrapbook"):
             gui.open_scrapbook()
-            gui.append_system_notice(f"📖 [System]: Opened {ai_name}'s Digital Scrapbook Album.")
+            gui.append_system_notice("📖 [System]: Opened Calypso's Digital Scrapbook Album.")
             return
 
         if stimulus_text.startswith("/conclave"):
@@ -3016,184 +1767,21 @@ def main():
             gui.open_image_viewer(config.IMAGES_OUTPUT_DIR, interval=timer)
             gui.append_system_notice(f"🖼️ [System]: Started borderless slideshow ({timer}s cycle).")
             return
-
-        if stimulus_text.startswith("/deepmind") or stimulus_text.startswith("/deep_mind"):
-            parts = stimulus_text.strip().split(maxsplit=1)
-            arg = parts[1].strip().lower() if len(parts) > 1 else ""
-            if arg in ("end", "exit", "stop", "close", "off"):
-                _conclude_deep_mind_session("🌿 [Deep Mind Concluded]")
-            elif arg in ("export", "save", "md"):
-                _export_deep_mind_session()
-            elif arg in ("undo", "restore", "rollback"):
-                u_ok, u_msg = deep_mind_agent.router.restore_workspace_backup()
-                if u_ok:
-                    gui.append_system_notice(f"↩️ [Workspace Backup Restored]: {u_msg}")
-                    deep_mind_engine.record_action_outcome(f"User ran /deepmind undo: {u_msg}")
-                else:
-                    gui.append_system_notice(f"ℹ️ [Deep Mind Undo]: {u_msg}")
-            elif arg.startswith("tools"):
-                t_parts = arg.split()
-                if len(t_parts) > 1 and t_parts[1] in ("on", "enable", "true"):
-                    deep_mind_engine.set_agent_tools_enabled(True)
-                    gui.append_system_notice("🛠️ [Deep Mind Agent Tools]: ENABLED (Inspect + Direct File Write / Patch Tools).")
-                elif len(t_parts) > 1 and t_parts[1] in ("off", "disable", "false"):
-                    deep_mind_engine.set_agent_tools_enabled(False)
-                    gui.append_system_notice("🔎 [Deep Mind Agent Tools]: DISABLED (Pure Code Review / Chat).")
-                else:
-                    _toggle_deep_mind_tools()
-                if deep_mind_engine.is_active:
-                    _surface_deep_mind_card(
-                        max(0.75, affinity.themes.get("Deep_Mind", {}).get("intensity", 0.75)),
-                        start_active=True,
-                    )
-            elif arg.startswith("write"):
-                w_parts = arg.split()
-                if len(w_parts) > 1 and w_parts[1] in ("on", "enable", "true", "direct"):
-                    deep_mind_engine.set_direct_write_enabled(True)
-                    deep_mind_agent.router.direct_write_enabled = True
-                    gui.append_system_notice(
-                        "✍️ [Deep Mind Direct Write]: ENABLED (Direct file creation & editing with mandatory backups in workspace/backup/)."
-                    )
-                elif len(w_parts) > 1 and w_parts[1] in ("off", "disable", "false", "card", "cards", "propose"):
-                    deep_mind_engine.set_direct_write_enabled(False)
-                    deep_mind_agent.router.direct_write_enabled = False
-                    gui.append_system_notice(
-                        "🛡️ [Deep Mind Write Mode]: APPROVAL CARDS ONLY (File writes staged as manual Action Deck proposal cards)."
-                    )
-                else:
-                    _toggle_deep_mind_direct_write()
-                if deep_mind_engine.is_active:
-                    _surface_deep_mind_card(
-                        max(0.75, affinity.themes.get("Deep_Mind", {}).get("intensity", 0.75)),
-                        start_active=True,
-                    )
-            elif arg in ("on", "start", "engage", "lock"):
-                affinity.themes.setdefault("Deep_Mind", {})["intensity"] = max(
-                    0.75, affinity.themes.get("Deep_Mind", {}).get("intensity", 0.0)
-                )
-                if not deep_mind_engine.is_active:
-                    _engage_deep_mind_session()
-                _surface_deep_mind_card(
-                    affinity.themes["Deep_Mind"]["intensity"],
-                    start_active=True,
-                )
-            else:
-                affinity.themes.setdefault("Deep_Mind", {})["intensity"] = max(
-                    0.75, affinity.themes.get("Deep_Mind", {}).get("intensity", 0.0)
-                )
-                _surface_deep_mind_card(
-                    affinity.themes["Deep_Mind"]["intensity"],
-                    start_active=deep_mind_engine.is_active,
-                )
-                if not deep_mind_engine.is_active:
-                    gui.append_system_notice("🧠 [System]: Deep Mind Analytical Stasis card surfaced on Action Deck.")
-            return
-
-        # 1.4 DEEP MIND ANALYTICAL STASIS INTERCEPTOR (CLEAN-ROOM GEMMA.MD EXECUTION)
-        if deep_mind_engine.is_active and not is_init:
-            if stimulus_text.startswith("[System") or stimulus_text.startswith("[PDF_INGEST") or stimulus_text.startswith("[GOAL_CREATED"):
-                logger.info("[DeepMind] Deferred Calypso system event while Limbic Stasis is active.")
-                return
-
-            deep_mind_exit_phrases = (
-                "exit deep mind", "end deep mind", "leave deep mind", "close deep mind",
-                "stop deep mind", "exit deepmind", "end deepmind", "leave deepmind",
-                "restore calypso", f"restore {ai_name.lower()}", "restore emotion engine",
-            )
-            if stimulus_text.strip().lower().rstrip(".!") in deep_mind_exit_phrases:
-                _conclude_deep_mind_session("🌿 [Deep Mind Concluded]")
-                return
-
-            if audio:
-                audio.stop_playback()
-
-            gemma_system_prompt = deep_mind_engine.load_gemma_prompt(personas)
-            action_outcomes_prefix = deep_mind_engine.consume_action_outcomes()
-            effective_dm_user_turn = (
-                f"{action_outcomes_prefix}\n\n{raw_user_input}"
-                if action_outcomes_prefix
-                else raw_user_input
-            )
-            deep_mind_engine.append_turn("user", effective_dm_user_turn)
-            dm_messages = deep_mind_engine.get_clean_messages()
-
-            gui.start_deep_mind_bubble(temperature=deep_mind_engine.temperature)
-            tools_consulted = []
-            if deep_mind_engine.agent_tools_enabled:
-                deep_mind_agent.router.direct_write_enabled = deep_mind_engine.direct_write_enabled
-                raw_reply, ollama_meta, pruned_dm_history, tools_consulted = deep_mind_agent.run_turn(
-                    system_prompt=gemma_system_prompt,
-                    history_messages=dm_messages,
-                    gui=gui,
-                    temperature=deep_mind_engine.temperature,
-                    prune_fn=prune_conversation_history,
-                )
-            else:
-                raw_reply, ollama_meta, pruned_dm_history = stream_ollama_to_gui(
-                    gemma_system_prompt,
-                    dm_messages,
-                    gui,
-                    options_override={"temperature": deep_mind_engine.temperature},
-                    preserve_brackets=True,
-                )
-            if raw_reply.startswith("[Notice: Ollama stream error:"):
-                logger.error(f"[DeepMind] Stream aborted: {raw_reply}")
-                deep_mind_engine.pop_last_user_turn_if_orphan()
-                gui.finish_deep_mind_stream(final_text="")
-                return
-
-            clean_reply = deep_mind_engine.clean_gemma_output(raw_reply)
-            _, clean_reply = _detect_and_strip_repetition(clean_reply)
-
-            diagnostics.record_llm_stream(
-                system_prompt=gemma_system_prompt,
-                user_prompt=raw_user_input,
-                raw_output=raw_reply,
-                cleaned_output=clean_reply,
-            )
-            try:
-                tokenizer_engine.record_turn_telemetry(
-                    system_prompt=gemma_system_prompt,
-                    pruned_history=pruned_dm_history,
-                    full_history_count=len(dm_messages),
-                    raw_output=raw_reply,
-                    cleaned_output=clean_reply,
-                    ollama_meta=ollama_meta,
-                    tier="gemma",
-                    mode="deep_mind_agent" if deep_mind_engine.agent_tools_enabled else "deep_mind",
-                )
-                gui.refresh_tokenizer_window()
-            except Exception as tok_err:
-                logger.debug(f"[Tokenizer] Deep Mind telemetry notice: {tok_err}")
-
-            gui.finish_deep_mind_stream(final_text=clean_reply)
-            if not clean_reply.strip():
-                logger.warning("[DeepMind] Blank response after thought extraction. Evicting orphan user prompt.")
-                deep_mind_engine.pop_last_user_turn_if_orphan()
-                gui.append_system_notice("⚠️ [Deep Mind Notice: Empty response received. Try speaking again.]")
-                return
-
-            deep_mind_engine.append_turn("assistant", clean_reply, tools_used=tools_consulted)
-            return
-
-        # If Deep Mind just closed moments ago, ensure its distillation thread finishes writing to
-        # conversation_history & ChromaDB BEFORE deception checks or episodic memory retrieval run.
-        if deep_mind_distill_thread is not None and deep_mind_distill_thread.is_alive():
-            deep_mind_distill_thread.join(timeout=25.0)
                     
         # 1.5 PDF LIBRARY INGESTION DISPATCHER
         if stimulus_text.startswith("[PDF_INGEST_COMPLETE:"):
             match = re.search(r'\[PDF_INGEST_COMPLETE:\s*(.*?)(?:\]|$)', stimulus_text)
             doc_names = match.group(1).strip() if match else "new reference material"
 
-            # Seed Calypso's autonomous companion interest from the new document (pulls distilled excerpt from library_engine)
-            clean_seed_topic = doc_names.split(",")[0].strip()
+            # Seed Calypso's autonomous companion interest from the new document
+            clean_seed_topic = doc_names.split(",")[0].strip().replace(".pdf", "").replace("_", " ")
+            clean_seed_topic = re.sub(r'^[0-9\s._-]+', '', clean_seed_topic).strip()
             if clean_seed_topic and len(clean_seed_topic) >= 3:
                 curiosity_engine.seed_companion_interest(
                     topic=clean_seed_topic,
                     domain="study",
                     inspiration_source=f"PDF Document: {doc_names}",
-                    initial_thought="",
+                    initial_thought=f"Studied external documentation on {clean_seed_topic}."
                 )
 
             manual_persona_override = "thoughtful"
@@ -3259,49 +1847,12 @@ def main():
                 stimulus_text = goal_manager.build_calendar_goal_discussion_prompt(created_goal)
             else:
                 return
-                
+
         # 2. SENSORY & NEUROCHEMICAL INTAKE
-        quest_turn_context_str = ""
         if is_init or stimulus_text.startswith("[System"):
             sensory = {"compound": 0.0, "arousal": 0.0}
             esteem_t = esteem.current_t_score
             esteem_cat = "neutral"
-
-            # Close the loop when the user responds to a Goal Check-in via Budget Overseer -> "<AI> Audit"
-            if (
-                stimulus_text.startswith("[System Notice: Your companion clicked '")
-                and "Audit' in the Deterministic Budget Overseer window." in stimulus_text
-            ):
-                targets_to_complete = []
-                if pending_goal_checkin:
-                    targets_to_complete.append((pending_goal_checkin.get("goal_id"), pending_goal_checkin.get("pct")))
-                    pending_goal_checkin = None
-
-                for g_cand, cp_cand in goal_manager.get_surfaced_or_due_sub100_checkpoints(financial_only=True):
-                    pair_key = (g_cand.get("id"), cp_cand.get("pct"))
-                    if pair_key not in targets_to_complete:
-                        targets_to_complete.append(pair_key)
-
-                # Also satisfy a single active goal whose check-in card is currently surfaced during a Budget Audit
-                if not targets_to_complete and len(goal_manager.get_active_goals()) == 1:
-                    for g_cand, cp_cand in goal_manager.get_surfaced_or_due_sub100_checkpoints(financial_only=False):
-                        if cp_cand.get("status") == "surfaced":
-                            targets_to_complete.append((g_cand.get("id"), cp_cand.get("pct")))
-
-                if targets_to_complete:
-                    audit_note = budget_manager.build_audit_goal_progress_note()
-                    for gid_t, pct_t in targets_to_complete:
-                        ok_a, _, _ = goal_manager.record_progress(gid_t, audit_note, checkpoint_pct=pct_t)
-                        if ok_a:
-                            if active_persistent_goal_card == (gid_t, pct_t):
-                                active_persistent_goal_card = None
-                                if hasattr(gui, "dismiss_persistent_checkin_card"):
-                                    gui.dismiss_persistent_checkin_card()
-                            gui.append_system_notice(
-                                f"🎯 [{pct_t}% Check-in Logged via {ai_name} Audit]: Progress recorded in Goal Tracker."
-                            )
-                    gui.refresh_calendar_window()
-                    gui.refresh_budget_window()
         else:
             homeostasis.apply_affinity_decay(affinity)
 
@@ -3365,47 +1916,6 @@ def main():
                     gui.append_system_notice(f"🎯 [{cp_pct}% Check-in Logged]: Progress recorded in Goal Tracker.")
                 pending_goal_checkin = None
 
-            # Closed-loop story completion when companion shares their Real-World Life Quest experience
-            quest_turn_context_str = ""
-            if (
-                life_quest_engine.is_awaiting_story()
-                and not raw_user_input.startswith("[")
-                and not raw_user_input.startswith("/")
-            ):
-                active_q_snap = life_quest_engine.get_active_quest() or {}
-                q_snap_title = active_q_snap.get("title", "Real-World Adventure")
-                if life_quest_engine.is_postponement_reply(stimulus_text):
-                    life_quest_engine.cancel_awaiting_story()
-                    gui.set_life_quest_card_listening(False)
-                    quest_turn_context_str = (
-                        f"\n### REAL-WORLD ADVENTURE NOTE:\n"
-                        f"- Your companion hasn't had a chance to do \"{q_snap_title}\" yet. "
-                        f"Let them know warmly that there is zero rush and they can share whenever they get around to it.\n"
-                    )
-                elif len(stimulus_text.strip()) >= 6:
-                    from modules.games.bankroll_manager import get_card_bankroll_manager
-                    bankroll_mgr = get_card_bankroll_manager()
-                    receipt = life_quest_engine.complete_active_quest(
-                        method="discussion",
-                        summary=stimulus_text,
-                        bankroll_manager=bankroll_mgr,
-                    )
-                    if receipt:
-                        _apply_life_quest_limbic_boost()
-                        awarded = receipt["chips_awarded"]
-                        gui.complete_life_quest_card_animation(
-                            f"🏆 Adventure Complete! +{awarded:,} Chips Awarded!"
-                        )
-                        gui.append_system_notice(
-                            f"🪙 [Quest Complete — +{awarded:,} Chips]: {receipt['reward_message']}"
-                        )
-                        quest_turn_context_str = (
-                            f"\n### REAL-WORLD ADVENTURE COMPLETED:\n"
-                            f"- Your companion just went out and completed the real-world adventure \"{q_snap_title}\" "
-                            f"and is telling you how it went! Celebrate their experience warmly and engage with the details "
-                            f"they just shared. Never mention chip counts, cards, or UI buttons.\n"
-                        )
-
             # Process turn for longitudinal interest extraction and natural mention reinforcement
             curiosity_engine.process_turn(stimulus_text, vader_compound=sensory["compound"])
 
@@ -3429,10 +1939,6 @@ def main():
 
                 if c_theme == "Wonder":
                     _surface_wonder_conclave_card(c_intensity)
-                elif c_theme == "Deep_Mind":
-                    _surface_deep_mind_card(c_intensity, topic_hint=raw_user_input, start_active=False)
-                elif c_theme == "Arousal":
-                    _surface_sensation_persona_card(c_intensity, label_val=c_label)
                 else:
                     def _accept_commitment(th=c_theme):
                         affinity.commit_to_affinity(th, duration=5)
@@ -3618,11 +2124,7 @@ def main():
         evasion_res = {"is_evasion": False}
 
         if not is_init and not is_scenario_start and not stimulus_text.startswith("[System"):
-            raw_memories = memory.retrieve_raw_memory_docs(
-                raw_user_input,
-                n_results=2,
-                distance_threshold=0.65
-            )
+            raw_memories = memory.retrieve_raw_memory_docs(raw_user_input, n_results=2)
             conflict_res = deception_engine.check_memory_conflict(raw_user_input, raw_memories)
 
             last_assistant = ""
@@ -3696,9 +2198,9 @@ def main():
                 dynamic_idle_delay = random.randint(240, 480)
                 active_ambiguity_context = amb_context or stimulus_text[:100]
             else:
-                # Preserve any unconsumed active_ambiguity_context until a Reverie check-in consumes or dismisses it
-                active_reverie_mode = "curious" if active_ambiguity_context else "baseline"
+                active_reverie_mode = "baseline"
                 dynamic_idle_delay = random.randint(480, 900)
+                active_ambiguity_context = ""
 
         felt = homeostasis.resolve_felt_state(neuro, esteem, affinity)
         tier = manual_persona_override if manual_persona_override else felt["final_tier"]
@@ -3776,13 +2278,6 @@ def main():
         if library_context_str:
             memory_context_str = (memory_context_str + "\n" if memory_context_str else "") + library_context_str
 
-        deep_mind_bridge_str = deep_mind_engine.consume_post_session_bridge_context()
-        if deep_mind_bridge_str:
-            memory_context_str = (memory_context_str + "\n" if memory_context_str else "") + deep_mind_bridge_str
-
-        if quest_turn_context_str:
-            memory_context_str = (memory_context_str + "\n" if memory_context_str else "") + quest_turn_context_str
-
         # Contextual awareness of companion's original creative works (Art, Poetry & Music)
         query_lower = query_memory_target.lower()
         if hasattr(memory, "get_recent_creative_works") and any(w in query_lower for w in ["art", "paint", "draw", "picture", "poem", "poetry", "verse", "creative", "canvas", "music", "song", "track", "compose", "melody", "resonance"]):
@@ -3856,14 +2351,6 @@ def main():
         if active_goals_block:
             temporal_context_str = f"{temporal_context_str}\n\n{active_goals_block}"
 
-        active_budget_block = budget_manager.get_active_budget_prompt_block()
-        if active_budget_block:
-            temporal_context_str = f"{temporal_context_str}\n\n{active_budget_block}"
-
-        active_nutrition_block = nutrition_manager.get_active_nutrition_prompt_block()
-        if active_nutrition_block:
-            temporal_context_str = f"{temporal_context_str}\n\n{active_nutrition_block}"
-
         # Somatic Reunion Reflex: If returning after 18+ hours away
         if not is_init and not stimulus_text.startswith("[System") and gap_seconds >= 64800:
             hours_away = int(gap_seconds // 3600)
@@ -3914,11 +2401,6 @@ def main():
         if music_manager and music_manager.is_playing:
             conclave_context_str += music_manager.get_listening_context_prompt()
 
-        visual_art_context_str = (
-            memory.get_visual_art_direction_prompt()
-            if hasattr(memory, "get_visual_art_direction_prompt") else ""
-        )
-
         system_prompt = build_system_prompt(
             current_tier=tier,
             persona_content=persona_content,
@@ -3934,8 +2416,7 @@ def main():
             deception_context=deception_context,
             coping_directive=coping_directive,
             conclave_context_str=conclave_context_str,
-            temporal_context_str=temporal_context_str,
-            visual_art_context_str=visual_art_context_str
+            temporal_context_str=temporal_context_str
         )
 
         turn_now_epoch = round(time.time(), 2)
@@ -3960,14 +2441,14 @@ def main():
 
         gui.start_assistant_bubble(tier)
         diagnostics.audit_limbic_state(neuro, esteem, affinity)
-        raw_reply, ollama_meta, pruned_turn_history = stream_ollama_to_gui(system_prompt, conversation_history, gui)
+        raw_reply = stream_ollama_to_gui(system_prompt, conversation_history, gui)
         if raw_reply.startswith("[Notice: Ollama stream error:"):
             logger.error(f"[Core] Stream aborted: {raw_reply}")
             if conversation_history and conversation_history[-1]["role"] == "user":
                 conversation_history.pop()
             return
 
-        clean_reply, img_prompt, new_milestone, entered_scenario_id, code_prompt, scenario_prompt, set_alarm_val, mind_key, evolve_trait_val, music_prompt, exit_scenario_val, remember_date_val, set_goal_val, goal_progress_val, log_expense_val, set_budget_val, set_bill_due_val, save_recipe_val, aldi_item_val, plan_meal_val, image_style_note_val = extract_and_clean(
+        clean_reply, img_prompt, new_milestone, entered_scenario_id, code_prompt, scenario_prompt, set_alarm_val, mind_key, evolve_trait_val, music_prompt, exit_scenario_val, remember_date_val, set_goal_val, goal_progress_val = extract_and_clean(
             raw_reply, is_email_mode=False
         )
         # Tap raw vs cleaned output for the debugger HUD
@@ -3977,21 +2458,6 @@ def main():
             raw_output=raw_reply,
             cleaned_output=clean_reply
         )
-        # Record turn token breakdown and Ollama API response metadata for Tokenizer Window
-        try:
-            tokenizer_engine.record_turn_telemetry(
-                system_prompt=system_prompt,
-                pruned_history=pruned_turn_history,
-                full_history_count=len(conversation_history),
-                raw_output=raw_reply,
-                cleaned_output=clean_reply,
-                ollama_meta=ollama_meta,
-                tier=tier,
-                mode="scenario" if scenario_engine.is_active else "chat",
-            )
-            gui.refresh_tokenizer_window()
-        except Exception as tok_err:
-            logger.debug(f"[Tokenizer] Telemetry record notice: {tok_err}")
         gui.finish_assistant_stream(final_text=clean_reply)
         if not clean_reply.strip():
             if img_prompt:
@@ -4086,95 +2552,12 @@ def main():
                 logger.debug(f"[GoalManager] Skipped SET_GOAL tag: {msg}")
 
         if goal_progress_val:
-            ok, msg, prog_g = goal_manager.record_progress_tag(goal_progress_val)
+            ok, msg, _ = goal_manager.record_progress_tag(goal_progress_val)
             if ok:
-                pending_goal_checkin = None
-                if prog_g and active_persistent_goal_card and active_persistent_goal_card[0] == prog_g.get("id"):
-                    cp_chk = next((c for c in prog_g.get("checkpoints", []) if c.get("pct") == active_persistent_goal_card[1]), None)
-                    if cp_chk and cp_chk.get("status") == "completed":
-                        active_persistent_goal_card = None
-                        if hasattr(gui, "dismiss_persistent_checkin_card"):
-                            gui.dismiss_persistent_checkin_card()
                 gui.refresh_calendar_window()
-                gui.refresh_budget_window()
                 gui.append_system_notice(f"🎯 [Goal Progress]: {msg}")
             else:
                 logger.debug(f"[GoalManager] Skipped GOAL_PROGRESS tag: {msg}")
-
-        # Finalize an engaged 25%/50%/75% Goal Check-in as completed once Calypso delivers her check-in/audit turn,
-        # while keeping pending_goal_checkin open in-session in case the companion adds a follow-up chat update.
-        if (
-            pending_goal_checkin
-            and pending_goal_checkin.get("awaiting_ack")
-            and stimulus_text.startswith("[System Event:")
-            and "Goal Reverie Check-in" in stimulus_text
-        ):
-            ack_gid = pending_goal_checkin.get("goal_id", "")
-            ack_pct = pending_goal_checkin.get("pct", 25)
-            goal_manager.mark_checkpoint_completed(
-                ack_gid,
-                ack_pct,
-                note=_build_default_goal_ack_note(ack_gid),
-                append_log=True
-            )
-            pending_goal_checkin["awaiting_ack"] = False
-            gui.refresh_calendar_window()
-            gui.refresh_budget_window()
-
-        if log_expense_val:
-            ok, msg, _ = budget_manager.parse_and_log_tag(log_expense_val)
-            if ok:
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"💰 [Budget Ledger]: {msg}")
-            else:
-                logger.debug(f"[BudgetManager] Skipped LOG_EXPENSE tag: {msg}")
-
-        if set_budget_val:
-            ok, msg = budget_manager.parse_and_set_budget_tag(set_budget_val)
-            if ok:
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"💰 [Budget Limit]: {msg}")
-            else:
-                logger.debug(f"[BudgetManager] Skipped SET_BUDGET tag: {msg}")
-
-        if set_bill_due_val:
-            ok, msg = budget_manager.parse_and_set_bill_due_tag(set_bill_due_val)
-            if ok:
-                gui.refresh_budget_window()
-                gui.refresh_calendar_window()
-                gui.append_system_notice(f"📅 [Bill Due Radar]: {msg}")
-            else:
-                logger.debug(f"[BudgetManager] Skipped SET_BILL_DUE tag: {msg}")
-
-        if save_recipe_val:
-            ok, msg, _ = nutrition_manager.parse_and_save_recipe_tag(save_recipe_val)
-            if ok:
-                gui.refresh_nutrition_window()
-                gui.append_system_notice(f"📖 [Recipe Vault]: {msg}")
-            else:
-                logger.debug(f"[NutritionManager] Skipped SAVE_RECIPE tag: {msg}")
-
-        if aldi_item_val:
-            ok, msg, _ = nutrition_manager.parse_and_save_aldi_item_tag(aldi_item_val)
-            if ok:
-                gui.refresh_nutrition_window()
-                gui.append_system_notice(f"🏪 [Aldi Pantry]: {msg}")
-            else:
-                logger.debug(f"[NutritionManager] Skipped ALDI_ITEM tag: {msg}")
-
-        if plan_meal_val:
-            ok, msg = nutrition_manager.parse_and_assign_meal_tag(plan_meal_val)
-            if ok:
-                gui.refresh_nutrition_window()
-                gui.append_system_notice(f"📅 [Meal Planner]: {msg}")
-            else:
-                logger.debug(f"[NutritionManager] Skipped PLAN_MEAL tag: {msg}")
-
-        if image_style_note_val and hasattr(memory, "update_learned_image_style"):
-            if memory.update_learned_image_style(image_style_note_val):
-                gui.append_system_notice(f"🎨 [Visual Mastery]: {active_ai_name} learned a new SDXL scene composition rule: '{image_style_note_val}'")
 
         _dispatch_image_card = None
         if img_prompt:
@@ -4191,24 +2574,23 @@ def main():
             quality_pos = anchor.get("quality_modifiers", {}).get("positive", "masterpiece, highly detailed")
             quality_neg = anchor.get("quality_modifiers", {}).get("negative", "text, watermark, blurry, deformed")
 
-            def _compose_full_positive(scene_prompt: str) -> tuple[str, bool, bool | None]:
-                p_low = (scene_prompt or "").lower()
-                self_p = any(w in p_low for w in [
-                    "portrait", "self-portrait", "calypso", "me", "girl", "woman", "her", "1girl", "blonde", "look like", "wearing", "eyes", "hair", "myself"
-                ]) or was_in_scenario or bool(scenario_engine and scenario_engine.active_scenario)
+            prompt_lower = img_prompt.lower()
+            # Sovereign Artistic Freedom vs Self-Portrait:
+            # Only attach persona anchor/face-swap if the prompt explicitly describes Calypso/a person or scenario
+            is_self_portrait = any(w in prompt_lower for w in [
+                "portrait", "self-portrait", "me", "girl", "woman", "her", "1girl", "blonde", "look like", "wearing", "eyes", "hair", "myself"
+            ]) or was_in_scenario or bool(scenario_engine and scenario_engine.active_scenario)
 
-                # If Calypso's scene description already explicitly specifies focal length/depth/lighting or wide shot,
-                # place her scene direction FIRST so SDXL gives her scene composition highest token weight!
-                if self_p:
-                    # Strip redundant heavy bokeh from features if Calypso explicitly asked for wide/environmental/deep focus
-                    active_feats = features
-                    if any(w in p_low for w in ["wide shot", "wide-angle", "wide angle", "full body", "landscape", "environment", "deep focus", "24mm", "35mm"]):
-                        active_feats = re.sub(r'(?:shallow depth of field|heavy bokeh|85mm lens|f/1\.8)[,\s]*', '', active_feats, flags=re.IGNORECASE).strip(" ,")
-                    parts = [p.strip(" ,") for p in [scene_prompt, subject, active_feats, quality_pos] if p and p.strip(" ,")]
-                    return ", ".join(parts), True, None
+            if is_self_portrait:
+                if was_in_scenario or (scenario_engine and scenario_engine.active_scenario):
+                    full_positive_prompt = f"{img_prompt}, {subject}, {features}, {quality_pos}".strip(", ")
                 else:
-                    parts = [p.strip(" ,") for p in [scene_prompt, quality_pos] if p and p.strip(" ,")]
-                    return ", ".join(parts), False, False
+                    full_positive_prompt = f"{subject}, {features}, {img_prompt}, {quality_pos}".strip(", ")
+                swap_target = None  # follows default config (swaps face to Calypso)
+            else:
+                # Pure autonomous fine art: no hardcoded blonde girl or pin-up anchors
+                full_positive_prompt = f"{img_prompt}, {quality_pos}".strip(", ")
+                swap_target = False  # Pure art, no face swapping
 
             full_negative_prompt = quality_neg
 
@@ -4224,103 +2606,6 @@ def main():
                 storybook_header = "📖 STORYBOOK // SCENE ILLUSTRATION"
 
             is_initial_auto_pass = [was_in_scenario]
-            attempted_prompts_history = [img_prompt]
-
-            def _reroll_prompt_callback(previous_prompt: str, attempt_num: int) -> tuple[str, str]:
-                """
-                When the user clicks Re-roll, Calypso actively re-imagines and writes a NEW prompt
-                to overcome the SDXL checkpoint's default bias and craft a more perfect image,
-                while learning from what didn't work.
-                """
-                active_sd_model = getattr(config, "SD_MODEL", "") or "sdxl.safetensors"
-                if hasattr(memory, "record_image_feedback"):
-                    memory.record_image_feedback(
-                        prompt_text=previous_prompt,
-                        outcome="rerolled",
-                        style_notes=f"Re-rolled on take #{attempt_num} to break out of {active_sd_model} default bias",
-                        sd_model_name=active_sd_model
-                    )
-
-                archetype_advice = (
-                    memory.get_sd_model_archetype_guidance(active_sd_model)
-                    if hasattr(memory, "get_sd_model_archetype_guidance")
-                    else f"Active SDXL Checkpoint: {active_sd_model}"
-                )
-                learned_context = (
-                    memory.get_visual_art_direction_prompt()
-                    if hasattr(memory, "get_visual_art_direction_prompt")
-                    else ""
-                )
-
-                # Rotate distinct compositional archetypes across takes so Calypso explores genuinely new visual directions
-                compositional_archetypes = [
-                    "Cinematic Environmental Wide/Medium-Wide Angle (24mm-35mm, rule of thirds, deep environmental focus showing the full surrounding architecture/landscape and dynamic body posture)",
-                    "Dramatic Chiaroscuro & Directional Rim Lighting (Three-quarter view or over-the-shoulder perspective, striking light-and-shadow contrast, vivid foreground and mid-ground textures)",
-                    "Dynamic Low-Angle or Elevated Perspective (Expressive motion, tactile fabric/attire details, atmospheric volumetric light rays, immersive depth)",
-                    "Candid Intimate Cinema Frame (50mm anamorphic lens feel, rich color grading, natural asymmetrical framing, emotive expression interacting directly with the setting)"
-                ]
-                suggested_archetype = compositional_archetypes[(attempt_num - 1) % len(compositional_archetypes)]
-                prior_takes_str = "\n".join(f"  - Take {idx + 1}: \"{p}\"" for idx, p in enumerate(attempted_prompts_history[-4:]))
-
-                reroll_sys = (
-                    f"You are {active_ai_name}, acting as sovereign Art Director perfecting a visual self-portrait / scene on SDXL.\n"
-                    f"Your previous image render was re-rolled because the SDXL pipeline defaulted to a suboptimal or repetitive image type.\n"
-                    f"{archetype_advice}\n"
-                    f"{learned_context}\n\n"
-                    f"### RE-ROLL ART DIRECTION RULES (TAKE #{attempt_num + 1}):\n"
-                    f"1. DO NOT repeat the same phrasing or static centered pose from prior takes. You MUST craft a genuinely NEW prompt that counteracts the model's default bias.\n"
-                    f"2. TARGET COMPOSITIONAL DIRECTION FOR THIS TAKE: {suggested_archetype}.\n"
-                    f"3. TAKE FULL CONTROL OF THE SCENE: Explicitly specify camera angle & shot framing, your exact attire/state, dynamic posture & facial expression, foreground/background environment details, and lighting palette.\n"
-                    f"4. Output your response in this EXACT two-line format (no markdown blocks, no extra chatter):\n"
-                    f"NEW_PROMPT: <your newly engineered, vivid SDXL scene prompt>\n"
-                    f"STYLE_LEARNED: <1 short sentence noting the camera/lighting/composition adjustment you are testing for {active_sd_model}>"
-                )
-                reroll_user = (
-                    f"Dialogue / Scene Context: \"{(clean_reply or stimulus_text)[:350]}\"\n"
-                    f"{f'Active Scenario: {sc_title}' if sc_title else ''}\n"
-                    f"Previous Attempted Prompts that were re-rolled:\n{prior_takes_str}\n\n"
-                    f"Formulate a fresh, superior SDXL prompt (NEW_PROMPT) and your learned art-direction note (STYLE_LEARNED) now."
-                )
-
-                raw_reroll = call_ollama(reroll_sys, reroll_user, timeout=45)
-                cleaned_reroll = re.sub(r'<think>.*?(?:</think>|$)', '', raw_reroll or "", flags=re.DOTALL | re.IGNORECASE).strip()
-
-                p_match = re.search(r'NEW_PROMPT:\s*(.+?)(?=\n\s*STYLE_LEARNED:|\Z)', cleaned_reroll, flags=re.DOTALL | re.IGNORECASE)
-                s_match = re.search(r'STYLE_LEARNED:\s*(.+)$', cleaned_reroll, flags=re.DOTALL | re.IGNORECASE)
-
-                new_prompt_text = p_match.group(1).strip().strip('"').strip("'") if p_match else ""
-                learned_note = s_match.group(1).strip().strip('"').strip("'") if s_match else f"Shifted to {suggested_archetype.split('(')[0].strip()}"
-
-                if not new_prompt_text:
-                    # Fallback if model didn't use the prefix
-                    lines = [ln.strip() for ln in cleaned_reroll.splitlines() if ln.strip() and not ln.strip().upper().startswith("STYLE_LEARNED")]
-                    if lines:
-                        new_prompt_text = re.sub(r'^\[?IMAGE_PROMPT:\s*', '', lines[0], flags=re.IGNORECASE).rstrip(']').strip(' "\'')
-
-                if not new_prompt_text or new_prompt_text.lower() == previous_prompt.lower():
-                    # Deterministic enrichment fallback if Ollama was unreachable
-                    new_prompt_text = f"{suggested_archetype.split('(')[0].strip()}, {previous_prompt}, volumetric lighting, detailed background scenery"
-
-                new_prompt_text = re.sub(r'\s+', ' ', new_prompt_text).strip(" ,")
-                attempted_prompts_history.append(new_prompt_text)
-
-                if learned_note and hasattr(memory, "update_learned_image_style"):
-                    memory.update_learned_image_style(learned_note)
-
-                logger.info(f"🎨 [Image Re-Roll Take #{attempt_num + 1}] New Prompt: '{new_prompt_text}' | Learned: '{learned_note}'")
-                return new_prompt_text, learned_note
-
-            def _approve_style_callback(approved_prompt: str, learned_note: str = ""):
-                active_sd_model = getattr(config, "SD_MODEL", "") or "sdxl.safetensors"
-                note = learned_note or f"High-resonance scene composition on {active_sd_model}"
-                if hasattr(memory, "record_image_feedback"):
-                    memory.record_image_feedback(
-                        prompt_text=approved_prompt,
-                        outcome="perfected",
-                        style_notes=note,
-                        sd_model_name=active_sd_model
-                    )
-                gui.append_system_notice(f"★ [Visual Mastery]: {active_ai_name} locked in this scene composition style for '{active_sd_model}'.")
 
             def _gen_callback(prompt_str):
                 if image_gen:
@@ -4338,16 +2623,11 @@ def main():
                         except Exception:
                             pass
 
-                    active_prompt = (prompt_str or img_prompt).strip()
-                    full_positive_prompt, is_self_portrait, swap_target = _compose_full_positive(active_prompt)
-
                     gen_meta = {
                         "style": "Storybook Roleplay Illustration" if was_in_scenario else "Conversational Artwork",
                         "is_self_portrait": is_self_portrait,
                         "tier": tier,
-                        "caption": clean_reply[:280] if clean_reply else "",
-                        "raw_scene_prompt": active_prompt,
-                        "sd_model": getattr(config, "SD_MODEL", "")
+                        "caption": clean_reply[:280] if clean_reply else ""
                     }
                     if sc_id:
                         gen_meta["scenario_id"] = sc_id
@@ -4365,7 +2645,7 @@ def main():
                         work_meta["file_path"] = str(res)
                         memory.save_creative_work(
                             work_type="artwork",
-                            title=active_prompt[:40] + ("..." if len(active_prompt) > 40 else ""),
+                            title=img_prompt[:40] + ("..." if len(img_prompt) > 40 else ""),
                             content=clean_reply[:280] if clean_reply else "Artistic expression during conversation.",
                             prompt=full_positive_prompt,
                             metadata=work_meta
@@ -4378,8 +2658,6 @@ def main():
                     img_prompt,
                     generate_callback=_gen_callback,
                     purge_callback=memory.purge_image_asset if hasattr(memory, "purge_image_asset") else None,
-                    reroll_prompt_callback=_reroll_prompt_callback,
-                    approve_callback=_approve_style_callback,
                     auto_render=was_in_scenario,
                     is_storybook=was_in_scenario,
                     header_label=storybook_header if was_in_scenario else None
@@ -4517,15 +2795,6 @@ def main():
                     current_t_score=esteem.current_t_score,
                     gui_callback=lambda notice: gui.root.after(0, lambda: gui.append_system_notice(notice))
                 )
-
-            if (
-                not is_scenario_start
-                and not was_in_scenario
-                and not scenario_engine.is_active
-                and not stimulus_text.startswith("[System")
-            ):
-                macro_reverie.record_turn(neuro, esteem, affinity)
-                life_quest_engine.record_turn(curiosity_engine=curiosity_engine)
 
             subconscious.trigger_subconscious(
                 user_text=record_target,
@@ -4842,8 +3111,7 @@ def main():
 
     def process_inputs():
         nonlocal conversation_history, dynamic_idle_delay, active_reverie_mode, active_ambiguity_context
-        nonlocal last_interaction_time, is_cycle_active, pending_curiosity_proposal, pending_goal_checkin, active_persistent_goal_card
-        nonlocal last_reverie_check_time, short_reverie_card_active
+        nonlocal last_interaction_time, is_cycle_active, pending_curiosity_proposal, pending_goal_checkin
         # Block greeting execution until first-run onboarding completes
         onboarding_event.wait()
 
@@ -4860,7 +3128,6 @@ def main():
         last_agency_tick_time = time.time()
         last_reverie_check_time = time.time()
         short_reverie_card_active = False
-        persistent_checkin_card_active = False
 
         MIN_IDLE_FOR_AGENCY = 120
         AGENCY_TICK_INTERVAL = 90
@@ -4926,9 +3193,6 @@ def main():
                     run_emotion_cycle(user_msg, is_init=False)
                 except Exception as cycle_err:
                     logger.error(f"[Core] Error processing turn: {cycle_err}", exc_info=True)
-                    if conversation_history and conversation_history[-1].get("role") == "user":
-                        conversation_history.pop()
-                    gui.finish_assistant_stream()
                     gui.append_system_notice(f"⚠️ [Processing Notice]: Internal state adjustment occurred ({cycle_err})")
                 finally:
                     is_cycle_active = False
@@ -4942,82 +3206,11 @@ def main():
                 time_since_reverie_check = time.time() - last_reverie_check_time
                 ai_name = settings_manager.get("ai_name", "Calypso")
 
-                # Self-heal card tracking flags if a widget was cleared or destroyed externally
-                if short_reverie_card_active and hasattr(gui, "has_active_reverie_card") and not gui.has_active_reverie_card():
-                    short_reverie_card_active = False
-                if persistent_checkin_card_active and hasattr(gui, "has_active_persistent_checkin_card") and not gui.has_active_persistent_checkin_card():
-                    persistent_checkin_card_active = False
-                    active_persistent_goal_card = None
-
-                # Auto-dismiss an active persistent Goal Check-in card if that checkpoint/goal was completed externally (e.g. Budget Overseer / Calendar)
-                if active_persistent_goal_card:
-                    g_chk = goal_manager.get_goal(active_persistent_goal_card[0])
-                    cp_chk = (
-                        next((c for c in g_chk.get("checkpoints", []) if c.get("pct") == active_persistent_goal_card[1]), None)
-                        if g_chk else None
-                    )
-                    if not g_chk or g_chk.get("status") != "active" or (cp_chk and cp_chk.get("status") == "completed"):
-                        active_persistent_goal_card = None
-                        persistent_checkin_card_active = False
-                        if hasattr(gui, "dismiss_persistent_checkin_card"):
-                            gui.dismiss_persistent_checkin_card()
-
-                # Priority 0.5: Proactive Monthly Bill Due-Date Radar (Persistent Non-Dismissible Check-In)
-                if (
-                    idle_duration >= 18 and
-                    not persistent_checkin_card_active and
-                    not affinity.is_asleep and
-                    not deep_mind_engine.is_active and
-                    not scenario_engine.is_active
-                ):
-                    due_bill = budget_manager.get_due_bill_checkin()
-                    if due_bill:
-                        persistent_checkin_card_active = True
-                        b_cat = due_bill["category"]
-                        b_month = due_bill.get("month_key")
-                        b_payload = budget_manager.build_bill_reverie_payload(due_bill, ai_name=ai_name)
-
-                        def _on_accept_bill_checkin(p=b_payload["reverie_prompt"]):
-                            nonlocal persistent_checkin_card_active
-                            persistent_checkin_card_active = False
-                            input_queue.put(p)
-
-                        def _on_snooze_bill_checkin(cn=b_cat, mk=b_month):
-                            nonlocal persistent_checkin_card_active
-                            budget_manager.snooze_bill_checkin(cn, hours=4.0, month_key=mk)
-                            persistent_checkin_card_active = False
-
-                        def _on_quick_log_bill(cat_n, amt_v, mk=b_month):
-                            nonlocal persistent_checkin_card_active
-                            ok_p, msg_p, _ = budget_manager.log_expense(
-                                cat_n, amt_v, description=f"Monthly {cat_n} Bill", month_key=mk
-                            )
-                            if ok_p:
-                                persistent_checkin_card_active = False
-                                gui.refresh_budget_window()
-                                gui.refresh_calendar_window()
-                                gui.append_system_notice(f"💰 [Bill Paid & Logged]: {msg_p}")
-                            return ok_p
-
-                        gui.append_reverie_proposal_card(
-                            note_text=b_payload["note_text"],
-                            on_accept=_on_accept_bill_checkin,
-                            on_ignore=_on_snooze_bill_checkin,
-                            header_text="💳 MANDATORY BILL DUE CHECK-IN",
-                            accept_text="Discuss Bill 💬",
-                            secondary_text="Snooze 4h ⏳",
-                            persistent=True,
-                            on_quick_log_bill=_on_quick_log_bill,
-                            bill_info=due_bill
-                        )
-                        continue
-
                 # Priority 1: Scheduled Personal Goal Check-In (25% / 50% / 75% Reverie or 100% Finale)
                 if (
                     idle_duration >= 20 and
-                    not persistent_checkin_card_active and
+                    not short_reverie_card_active and
                     not affinity.is_asleep and
-                    not deep_mind_engine.is_active and
                     not scenario_engine.is_active
                 ):
                     due_goal_pair = goal_manager.get_due_checkpoint()
@@ -5025,57 +3218,35 @@ def main():
                         due_goal, due_cp = due_goal_pair
                         cp_pct = due_cp.get("pct", 25)
                         g_id = due_goal.get("id", "")
+                        last_reverie_check_time = time.time()
 
                         if cp_pct == 100:
-                            # 100% Check-in initiates the Goal Finale GUI Card AND (on first arrival) a final check-in
-                            already_engaged_100 = bool(due_cp.get("engaged_at"))
+                            # 100% Check-in initiates the Goal Finale GUI Card AND a final check-in
                             goal_manager.mark_checkpoint_surfaced(g_id, 100)
-                            _surface_goal_finale(due_goal, trigger_chat=(not already_engaged_100))
+                            _surface_goal_finale(due_goal, trigger_chat=True)
                             continue
                         else:
-                            # 25% / 50% / 75% Check-in uses the Persistent Reverie Check-in Card
-                            persistent_checkin_card_active = True
-                            active_persistent_goal_card = (g_id, cp_pct)
+                            # 25% / 50% / 75% Check-in uses the Reverie Check-in Card
+                            short_reverie_card_active = True
                             goal_manager.mark_checkpoint_surfaced(g_id, cp_pct)
                             payload = goal_manager.build_reverie_checkin_payload(due_goal, due_cp, ai_name=ai_name)
 
                             def _on_accept_goal_checkin(p=payload["reverie_prompt"], gid=g_id, pct=cp_pct):
-                                nonlocal pending_goal_checkin, persistent_checkin_card_active, active_persistent_goal_card
-                                persistent_checkin_card_active = False
-                                active_persistent_goal_card = None
-                                goal_manager.mark_checkpoint_engaged(gid, pct)
-                                pending_goal_checkin = {"goal_id": gid, "pct": pct, "awaiting_ack": True}
+                                nonlocal pending_goal_checkin, short_reverie_card_active
+                                short_reverie_card_active = False
+                                pending_goal_checkin = {"goal_id": gid, "pct": pct}
                                 input_queue.put(p)
 
-                            def _on_complete_goal_checkin(gid=g_id, pct=cp_pct):
-                                nonlocal pending_goal_checkin, persistent_checkin_card_active, active_persistent_goal_card
-                                persistent_checkin_card_active = False
-                                active_persistent_goal_card = None
-                                note = _build_default_goal_ack_note(gid)
-                                ok_c, _, _ = goal_manager.record_progress(gid, note, checkpoint_pct=pct)
-                                if pending_goal_checkin and pending_goal_checkin.get("goal_id") == gid and pending_goal_checkin.get("pct") == pct:
-                                    pending_goal_checkin = None
-                                if ok_c:
-                                    gui.refresh_calendar_window()
-                                    gui.refresh_budget_window()
-                                    gui.append_system_notice(f"🎯 [{pct}% Check-in Completed]: Marked complete in Goal Tracker.")
-
                             def _on_ignore_goal_checkin(gid=g_id, pct=cp_pct):
-                                nonlocal persistent_checkin_card_active, active_persistent_goal_card
-                                active_persistent_goal_card = None
+                                nonlocal last_reverie_check_time, short_reverie_card_active
                                 goal_manager.snooze_checkpoint(gid, pct, minutes=30)
-                                persistent_checkin_card_active = False
+                                last_reverie_check_time = time.time()
+                                short_reverie_card_active = False
 
                             gui.append_reverie_proposal_card(
                                 note_text=payload["note_text"],
                                 on_accept=_on_accept_goal_checkin,
-                                on_ignore=_on_ignore_goal_checkin,
-                                on_complete=_on_complete_goal_checkin,
-                                complete_text="✓ Done",
-                                header_text=f"🎯 MANDATORY {cp_pct}% GOAL CHECK-IN",
-                                accept_text="Report Progress 💬",
-                                secondary_text="Snooze 30m ⏳",
-                                persistent=True
+                                on_ignore=_on_ignore_goal_checkin
                             )
                             continue
 
@@ -5086,7 +3257,6 @@ def main():
                     not music_manager.is_paused and
                     not short_reverie_card_active and
                     not affinity.is_asleep and
-                    not deep_mind_engine.is_active and
                     not scenario_engine.is_active
                 ):
                     reverie_track = music_manager.consume_pending_music_reverie(min_elapsed_sec=8.0)
@@ -5123,101 +3293,12 @@ def main():
                             )
                             continue
 
-                # Priority 1.8: 100-Round Real-World Life Quest Reverie Check-In
-                if (
-                    idle_duration >= 35 and
-                    life_quest_engine.has_pending_reverie() and
-                    not life_quest_engine.has_active_quest() and
-                    not short_reverie_card_active and
-                    not persistent_checkin_card_active and
-                    not affinity.is_asleep and
-                    not deep_mind_engine.is_active and
-                    not scenario_engine.is_active
-                ):
-                    quest_payload = life_quest_engine.get_pending_reverie(ai_name=ai_name)
-                    if quest_payload:
-                        short_reverie_card_active = True
-                        last_reverie_check_time = time.time()
-
-                        def _on_accept_quest_reverie(p=quest_payload["reverie_prompt"]):
-                            nonlocal short_reverie_card_active
-                            short_reverie_card_active = False
-                            accepted_q = life_quest_engine.accept_reverie_into_active_quest()
-                            if accepted_q:
-                                _surface_life_quest_card(accepted_q)
-                                affinity.add_charge("Curiosity", 0.14)
-                                affinity.add_charge("Harmony", 0.10)
-                            input_queue.put(p)
-
-                        def _on_ignore_quest_reverie():
-                            nonlocal last_reverie_check_time, short_reverie_card_active
-                            life_quest_engine.ignore_pending_reverie(cooldown_rounds=25)
-                            last_reverie_check_time = time.time()
-                            short_reverie_card_active = False
-
-                        gui.append_reverie_proposal_card(
-                            note_text=quest_payload["note_text"],
-                            on_accept=_on_accept_quest_reverie,
-                            on_ignore=_on_ignore_quest_reverie,
-                            header_text="🧭 IDLE REVERIE // REAL-WORLD SPARK",
-                            accept_text="Hear Idea 💬",
-                            secondary_text="Maybe Later ✕",
-                        )
-                        continue
-
-                # Priority 2: 25-Round Macro Reverie Check-In (Surfaces at first ~40s conversational pause)
-                if (
-                    idle_duration >= 40 and
-                    macro_reverie.has_pending_reverie() and
-                    not short_reverie_card_active and
-                    not persistent_checkin_card_active and
-                    not affinity.is_asleep and
-                    not deep_mind_engine.is_active and
-                    not scenario_engine.is_active
-                ):
-                    macro_payload = macro_reverie.get_pending_reverie(ai_name=ai_name)
-                    if macro_payload:
-                        macro_arch = macro_payload.get("archetype", "grounded_equilibrium")
-                        short_reverie_card_active = True
-                        last_reverie_check_time = time.time()
-
-                        def _on_accept_macro_reverie(p=macro_payload["reverie_prompt"], arch=macro_arch):
-                            nonlocal short_reverie_card_active
-                            short_reverie_card_active = False
-                            macro_reverie.clear_pending_reverie()
-                            macro_reverie.apply_acceptance_somatic_shift(arch, neuro, affinity)
-                            shift_felt = homeostasis.resolve_felt_state(neuro, esteem, affinity)
-                            gui.update_telemetry(
-                                vader_score=0.0,
-                                current_tier=manual_persona_override or shift_felt["final_tier"],
-                                neuro_data=neuro.chemicals,
-                                esteem_val=esteem.current_t_score,
-                                affinity_data=affinity.themes
-                            )
-                            input_queue.put(p)
-
-                        def _on_ignore_macro_reverie():
-                            nonlocal last_reverie_check_time, short_reverie_card_active
-                            macro_reverie.clear_pending_reverie()
-                            last_reverie_check_time = time.time()
-                            short_reverie_card_active = False
-
-                        gui.append_reverie_proposal_card(
-                            note_text=macro_payload["note_text"],
-                            on_accept=_on_accept_macro_reverie,
-                            on_ignore=_on_ignore_macro_reverie,
-                            header_text="🌿 DEEP REVERIE // HEART-TO-HEART",
-                            accept_text="Check In 💬"
-                        )
-                        continue
-
                 # Dynamic Cognitive Idle Check-In
                 if (
                     idle_duration >= dynamic_idle_delay and
                     time_since_reverie_check >= dynamic_idle_delay and
                     not short_reverie_card_active and
                     not affinity.is_asleep and
-                    not deep_mind_engine.is_active and
                     len(conversation_history) >= 2
                 ):
                     short_reverie_card_active = True
@@ -5229,30 +3310,30 @@ def main():
                     curiosity_level = affinity.themes.get("Curiosity", {}).get("intensity", 0.0)
 
                     # Determine effective reverie mode
-                    has_dream_inquiry = bool(
-                        curiosity_engine and curiosity_engine.has_pending_dream_inquiry()
-                    )
                     check_mode = active_reverie_mode
                     if check_mode == "baseline":
                         if effective_tier in ["thoughtful", "melancholy"] or is_study_session_active:
                             check_mode = "thoughtful"
-                        elif (
-                            effective_tier in ["curious", "inquiry"]
-                            or curiosity_level >= 0.40
-                            or has_dream_inquiry
-                            or bool(active_ambiguity_context)
-                        ):
+                        elif effective_tier in ["curious", "inquiry"] or curiosity_level >= 0.40:
                             check_mode = "curious"
 
                     current_leap_key = None
-                    consumed_live_ambiguity = False
                     if check_mode == "thoughtful":
                         reverie_prompt = "[System Event: Emotional tension or deep reflective quiet detected. Check in with gentle, observant somatic care.]"
                         card_note = f"{ai_name} looks over with quiet concern..."
                     elif check_mode == "curious":
                         curious_instructions = personas.load_persona("curious")
-                        if active_ambiguity_context and not has_dream_inquiry:
-                            consumed_live_ambiguity = True
+                        curiosity_leap = curiosity_engine.generate_associative_leap()
+                        if curiosity_leap:
+                            payload = curiosity_engine.format_reverie_card_payload(
+                                leap=curiosity_leap,
+                                ai_name=ai_name,
+                                curious_instructions=curious_instructions
+                            )
+                            card_note = payload["note_text"]
+                            reverie_prompt = payload["reverie_prompt"]
+                            current_leap_key = payload["leap_key"]
+                        elif active_ambiguity_context:
                             reverie_prompt = (
                                 f"[System Event: You've been pondering what they meant by their phrasing ({active_ambiguity_context}).\n"
                                 f"Adhere to this mindset:\n{curious_instructions}\n"
@@ -5260,39 +3341,24 @@ def main():
                             )
                             card_note = f"{ai_name} looks lost in thought, turning over an unanswered question..."
                         else:
-                            curiosity_leap = curiosity_engine.generate_associative_leap()
-                            if curiosity_leap:
-                                payload = curiosity_engine.format_reverie_card_payload(
-                                    leap=curiosity_leap,
-                                    ai_name=ai_name,
-                                    curious_instructions=curious_instructions
-                                )
-                                card_note = payload["note_text"]
-                                reverie_prompt = payload["reverie_prompt"]
-                                current_leap_key = payload["leap_key"]
-                            else:
-                                reverie_prompt = (
-                                    f"[System Event: Natural curiosity sparked while quiet.\n"
-                                    f"Adhere to this mindset:\n{curious_instructions}\n"
-                                    f"Ask one targeted, conceptually deep question about their thoughts or recent topics.]"
-                                )
-                                card_note = f"{ai_name} looks lost in thought, turning over an unanswered question..."
+                            reverie_prompt = (
+                                f"[System Event: Natural curiosity sparked while quiet.\n"
+                                f"Adhere to this mindset:\n{curious_instructions}\n"
+                                f"Ask one targeted, conceptually deep question about their thoughts or recent topics.]"
+                            )
+                            card_note = f"{ai_name} looks lost in thought, turning over an unanswered question..."
                     else:
                         reverie_prompt = "[System Event: Quiet idle check-in.]"
                         card_note = f"{ai_name} looks over quietly, contemplating a gentle thought or check-in..."
 
-                    def _on_accept_short(p=reverie_prompt, lk=current_leap_key, clr_amb=consumed_live_ambiguity):
-                        nonlocal pending_curiosity_proposal, short_reverie_card_active, active_ambiguity_context, active_reverie_mode
-                        short_reverie_card_active = False
-                        if clr_amb:
-                            active_ambiguity_context = ""
-                            active_reverie_mode = "baseline"
+                    def _on_accept_short(p=reverie_prompt, lk=current_leap_key):
+                        nonlocal pending_curiosity_proposal
                         if lk:
                             pending_curiosity_proposal = {"leap_key": lk, "turns": 0}
                         input_queue.put(p)
 
                     def _on_ignore_short(lk=current_leap_key):
-                        nonlocal last_reverie_check_time, short_reverie_card_active, dynamic_idle_delay, active_ambiguity_context, active_reverie_mode, pending_curiosity_proposal
+                        nonlocal last_reverie_check_time, short_reverie_card_active, dynamic_idle_delay, active_ambiguity_context, pending_curiosity_proposal
                         # DO NOT reset last_interaction_time here!
                         if lk:
                             curiosity_engine.record_proposal_feedback(lk, outcome="lukewarm")
@@ -5301,7 +3367,6 @@ def main():
                         short_reverie_card_active = False
                         dynamic_idle_delay = random.randint(900, 1800)
                         active_ambiguity_context = ""
-                        active_reverie_mode = "baseline"
 
                     gui.append_reverie_proposal_card(
                         note_text=card_note,
@@ -5309,12 +3374,12 @@ def main():
                         on_ignore=_on_ignore_short
                     )
 
-                # Autonomous Agency Polling (wakeful tasks + sleep-only maintenance tasks; filtered in tick())
+                # Autonomous Agency Polling
                 time_since_agency_tick = time.time() - last_agency_tick_time
                 if (
                     idle_duration >= MIN_IDLE_FOR_AGENCY and
                     time_since_agency_tick >= AGENCY_TICK_INTERVAL and
-                    not deep_mind_engine.is_active and
+                    not affinity.is_asleep and
                     not scenario_engine.is_active and
                     not agency_engine.is_busy
                 ):
@@ -5364,7 +3429,7 @@ def main():
 
             while True:
                 try:
-                    if email_service.is_configured and not agency_engine.is_busy and not is_cycle_active and not deep_mind_engine.is_active:
+                    if email_service.is_configured and not agency_engine.is_busy and not is_cycle_active:
                         with agency_engine.lock:
                             agency_engine.is_busy = True
 
